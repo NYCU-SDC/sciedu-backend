@@ -1,24 +1,31 @@
 package materials
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"sciedu-backend/internal/auth"
 
+	handlerutil "github.com/NYCU-SDC/summer/pkg/handler"
 	logutil "github.com/NYCU-SDC/summer/pkg/log"
 	middlewareutil "github.com/NYCU-SDC/summer/pkg/middleware"
 	problemutil "github.com/NYCU-SDC/summer/pkg/problem"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
+type HandlerService interface {
+	ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error)
+}
+
 type Handler struct {
-	service       *Service
+	service       HandlerService
 	logger        *zap.Logger
 	problemWriter *problemutil.HttpWriter
 }
 
-func NewHandler(service *Service, logger *zap.Logger) *Handler {
+func NewHandler(service HandlerService, logger *zap.Logger) *Handler {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
@@ -40,9 +47,23 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil
 	handle("POST /api/courses/{id}/copies", managementAccess, h.CopyCourse)
 }
 
-// ReadEditor returns a complete EditorDocument snapshot. Implemented in Phase 2.
+// ReadEditor returns a complete EditorDocument snapshot for a native v2 course.
 func (h *Handler) ReadEditor(w http.ResponseWriter, r *http.Request) {
-	h.notImplemented(w, r)
+	ctx := r.Context()
+	logger := logutil.WithContext(ctx, h.logger)
+
+	id, err := handlerutil.ParseUUID(r.PathValue("id"))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+
+	doc, err := h.service.ReadDocument(ctx, id)
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+	handlerutil.WriteJSONResponse(w, http.StatusOK, doc)
 }
 
 // SaveEditor atomically replaces the whole course document. Implemented in Phase 3.

@@ -38,3 +38,32 @@ SET status = 'COMPLETED',
     updated_at = now()
 WHERE id = $1
 RETURNING id, status, response_status, response_body, updated_at;
+
+-- name: ListPagesForDocument :many
+SELECT id, title, display_order, presentation, created_at, updated_at
+FROM pages
+WHERE course_id = $1
+ORDER BY display_order;
+
+-- name: ListBlocksForDocument :many
+SELECT b.id, b.page_id, b.content_id, b.question_id, b.display_order, b.required, b.created_at, b.updated_at
+FROM page_blocks b
+JOIN pages p ON p.id = b.page_id
+WHERE p.course_id = $1
+ORDER BY b.page_id, b.display_order;
+
+-- name: ListContentsByIDs :many
+SELECT id, type, content
+FROM contents
+WHERE id = ANY($1::uuid[]);
+
+-- name: ListQuestionsByIDs :many
+SELECT id, content, type
+FROM questions
+WHERE id = ANY($1::uuid[]);
+
+-- name: ListOptionsByQuestionIDs :many
+SELECT id, question_id, content, label
+FROM options
+WHERE question_id = ANY($1::uuid[])
+ORDER BY question_id, label;

@@ -45,6 +45,40 @@ func (s *Store) CourseDocumentHeader(ctx context.Context, id uuid.UUID) (Course,
 	return course, nil
 }
 
+// PagesForDocument returns a course's pages (with presentation) in display order.
+func (s *Store) PagesForDocument(ctx context.Context, courseID uuid.UUID) ([]ListPagesForDocumentRow, error) {
+	return s.queries.ListPagesForDocument(ctx, courseID)
+}
+
+// BlocksForDocument returns every block across a course's pages in display order.
+func (s *Store) BlocksForDocument(ctx context.Context, courseID uuid.UUID) ([]PageBlock, error) {
+	return s.queries.ListBlocksForDocument(ctx, courseID)
+}
+
+// ContentsByIDs hydrates referenced TEXT/MEDIA resources.
+func (s *Store) ContentsByIDs(ctx context.Context, ids []uuid.UUID) ([]Content, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.queries.ListContentsByIDs(ctx, ids)
+}
+
+// QuestionsByIDs hydrates referenced questions, excluding correct answers.
+func (s *Store) QuestionsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListQuestionsByIDsRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.queries.ListQuestionsByIDs(ctx, ids)
+}
+
+// OptionsByQuestionIDs returns choice options for the given questions.
+func (s *Store) OptionsByQuestionIDs(ctx context.Context, ids []uuid.UUID) ([]ListOptionsByQuestionIDsRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.queries.ListOptionsByQuestionIDs(ctx, ids)
+}
+
 // BumpCourseRevision advances the revision only when expectedRevision still
 // matches. A concurrent write (no row) surfaces as ErrRevisionConflict.
 func (s *Store) BumpCourseRevision(ctx context.Context, id uuid.UUID, expectedRevision int64) (int64, error) {
