@@ -14,7 +14,7 @@ import (
 const createPage = `-- name: CreatePage :one
 INSERT INTO pages (course_id, title, display_order)
 VALUES ($1, $2, $3)
-RETURNING id, course_id, title, display_order, created_at, updated_at
+RETURNING id, course_id, title, display_order, presentation, created_at, updated_at
 `
 
 type CreatePageParams struct {
@@ -31,6 +31,7 @@ func (q *Queries) CreatePage(ctx context.Context, arg CreatePageParams) (Page, e
 		&i.CourseID,
 		&i.Title,
 		&i.DisplayOrder,
+		&i.Presentation,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -63,7 +64,7 @@ func (q *Queries) DeletePage(ctx context.Context, id uuid.UUID) (int64, error) {
 }
 
 const getPageByID = `-- name: GetPageByID :one
-SELECT id, course_id, title, display_order, created_at, updated_at
+SELECT id, course_id, title, display_order, presentation, created_at, updated_at
 FROM pages
 WHERE id = $1
 `
@@ -76,6 +77,7 @@ func (q *Queries) GetPageByID(ctx context.Context, id uuid.UUID) (Page, error) {
 		&i.CourseID,
 		&i.Title,
 		&i.DisplayOrder,
+		&i.Presentation,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -83,7 +85,7 @@ func (q *Queries) GetPageByID(ctx context.Context, id uuid.UUID) (Page, error) {
 }
 
 const listPagesByCourse = `-- name: ListPagesByCourse :many
-SELECT id, course_id, title, display_order, created_at, updated_at
+SELECT id, course_id, title, display_order, presentation, created_at, updated_at
 FROM pages
 WHERE course_id = $1
 ORDER BY display_order
@@ -103,6 +105,7 @@ func (q *Queries) ListPagesByCourse(ctx context.Context, courseID uuid.UUID) ([]
 			&i.CourseID,
 			&i.Title,
 			&i.DisplayOrder,
+			&i.Presentation,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -139,7 +142,7 @@ SET display_order = data.ord - 1,
 FROM unnest($2::uuid[]) WITH ORDINALITY AS data(id, ord)
 WHERE pages.id = data.id
   AND pages.course_id = $1
-RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.created_at, pages.updated_at
+RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.presentation, pages.created_at, pages.updated_at
 `
 
 type SetPageOrdersParams struct {
@@ -163,6 +166,7 @@ func (q *Queries) SetPageOrders(ctx context.Context, arg SetPageOrdersParams) ([
 			&i.CourseID,
 			&i.Title,
 			&i.DisplayOrder,
+			&i.Presentation,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -182,7 +186,7 @@ SET title = $2,
     display_order = $3,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, course_id, title, display_order, created_at, updated_at
+RETURNING id, course_id, title, display_order, presentation, created_at, updated_at
 `
 
 type UpdatePageParams struct {
@@ -199,6 +203,7 @@ func (q *Queries) UpdatePage(ctx context.Context, arg UpdatePageParams) (Page, e
 		&i.CourseID,
 		&i.Title,
 		&i.DisplayOrder,
+		&i.Presentation,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

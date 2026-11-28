@@ -188,13 +188,18 @@ type CorrectAnswer struct {
 }
 
 type Course struct {
-	ID          uuid.UUID
-	Code        string
-	Title       string
-	Description pgtype.Text
-	Status      CourseStatus
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	ID                uuid.UUID
+	Code              string
+	Title             string
+	Description       pgtype.Text
+	Status            CourseStatus
+	Revision          int64
+	Presentation      []byte
+	PresetSelection   string
+	PresetID          pgtype.Text
+	EditBlockedReason pgtype.Text
+	CreatedAt         pgtype.Timestamptz
+	UpdatedAt         pgtype.Timestamptz
 }
 
 type Experiment struct {
@@ -220,6 +225,20 @@ type ExperimentParticipant struct {
 	ExperimentID uuid.UUID
 	UserID       uuid.UUID
 	AssignedAt   pgtype.Timestamptz
+}
+
+type IdempotencyRecord struct {
+	ID                 uuid.UUID
+	ActorID            uuid.UUID
+	Method             string
+	Path               string
+	IdempotencyKey     uuid.UUID
+	RequestFingerprint string
+	Status             string
+	ResponseStatus     pgtype.Int4
+	ResponseBody       []byte
+	CreatedAt          pgtype.Timestamptz
+	UpdatedAt          pgtype.Timestamptz
 }
 
 type Message struct {
@@ -271,6 +290,7 @@ type Page struct {
 	CourseID     uuid.UUID
 	Title        string
 	DisplayOrder int32
+	Presentation []byte
 	CreatedAt    pgtype.Timestamptz
 	UpdatedAt    pgtype.Timestamptz
 }

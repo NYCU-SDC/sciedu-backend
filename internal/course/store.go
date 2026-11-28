@@ -60,7 +60,7 @@ func (s *Store) Create(ctx context.Context, params CreateParams) (Record, error)
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
 func (s *Store) List(ctx context.Context, params ListParams) ([]Record, error) {
@@ -76,7 +76,7 @@ func (s *Store) List(ctx context.Context, params ListParams) ([]Record, error) {
 
 	records := make([]Record, 0, len(rows))
 	for _, row := range rows {
-		records = append(records, toRecord(row))
+		records = append(records, toRecord(GetCourseByIDRow(row)))
 	}
 	return records, nil
 }
@@ -93,7 +93,7 @@ func (s *Store) ByID(ctx context.Context, id uuid.UUID) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
 func (s *Store) CourseForStudent(ctx context.Context, studentID, courseID uuid.UUID) (StudentCourseDecision, error) {
@@ -128,7 +128,7 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
 func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
@@ -136,10 +136,13 @@ func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseSta
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
-func toRecord(row Course) Record {
+// toRecord maps a 7-column course projection to the domain record. All course
+// read/write queries return structurally identical rows, so callers convert to
+// GetCourseByIDRow; the extra v2 columns on the courses table are read elsewhere.
+func toRecord(row GetCourseByIDRow) Record {
 	return Record{
 		ID:          row.ID,
 		Code:        row.Code,

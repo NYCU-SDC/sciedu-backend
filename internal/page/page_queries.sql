@@ -1,18 +1,18 @@
 -- name: ListPagesByCourse :many
-SELECT id, course_id, title, display_order, created_at, updated_at
+SELECT id, course_id, title, display_order, presentation, created_at, updated_at
 FROM pages
 WHERE course_id = $1
 ORDER BY display_order;
 
 -- name: GetPageByID :one
-SELECT id, course_id, title, display_order, created_at, updated_at
+SELECT id, course_id, title, display_order, presentation, created_at, updated_at
 FROM pages
 WHERE id = $1;
 
 -- name: CreatePage :one
 INSERT INTO pages (course_id, title, display_order)
 VALUES ($1, $2, $3)
-RETURNING id, course_id, title, display_order, created_at, updated_at;
+RETURNING id, course_id, title, display_order, presentation, created_at, updated_at;
 
 -- name: UpdatePage :one
 UPDATE pages
@@ -20,7 +20,7 @@ SET title = $2,
     display_order = $3,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, course_id, title, display_order, created_at, updated_at;
+RETURNING id, course_id, title, display_order, presentation, created_at, updated_at;
 
 -- name: DeletePage :execrows
 DELETE FROM pages
@@ -50,4 +50,4 @@ SET display_order = data.ord - 1,
 FROM unnest(sqlc.arg(page_ids)::uuid[]) WITH ORDINALITY AS data(id, ord)
 WHERE pages.id = data.id
   AND pages.course_id = sqlc.arg(course_id)
-RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.created_at, pages.updated_at;
+RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.presentation, pages.created_at, pages.updated_at;
