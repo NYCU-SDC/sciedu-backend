@@ -3,10 +3,12 @@ package materials
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const uniqueViolationCode = "23505"
@@ -126,4 +128,206 @@ func (s *Store) CompleteIdempotencyRecord(ctx context.Context, id uuid.UUID, res
 		ResponseBody:   responseBody,
 	})
 	return err
+}
+
+// ReleaseIdempotencyKey removes an in-progress claim whose request failed, so a
+// retry with the same key can reclaim it.
+func (s *Store) ReleaseIdempotencyKey(ctx context.Context, id uuid.UUID) error {
+	return s.queries.DeleteIdempotencyRecord(ctx, id)
+}
+
+// SaveDocument atomically replaces a course's pages, blocks, metadata,
+// presentation and preset. It locks and bumps the revision (ErrRevisionConflict
+// on a stale expected revision), verifies referenced resources exist
+// (ErrInvalidReference), writes the new snapshot, then re-reads it inside the
+// same transaction so the returned parts reflect exactly what was committed.
+func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRevision int64, doc normalizedDoc) (documentParts, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return documentParts{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+
+	// Deferrable unique (page/block display_order) so mid-transaction reorders
+	// don't trip on transient collisions.
+	if _, err := tx.Exec(ctx, "SET CONSTRAINTS ALL DEFERRED"); err != nil {
+		return documentParts{}, err
+	}
+
+	if err := verifyResources(ctx, q, doc); err != nil {
+		return documentParts{}, err
+	}
+
+	description := pgText(doc.description)
+	presetID := pgText(doc.presetID)
+	if _, err := q.SaveCourseDocument(ctx, SaveCourseDocumentParams{
+		ID:              courseID,
+		Revision:        expectedRevision,
+		Code:            doc.code,
+		Title:           doc.title,
+		Description:     description,
+		Presentation:    doc.presentation,
+		PresetSelection: doc.presetSelection,
+		PresetID:        presetID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return documentParts{}, ErrRevisionConflict
+		}
+		return documentParts{}, err
+	}
+
+	pageIDs := make([]uuid.UUID, 0, len(doc.pages))
+	blockIDs := make([]uuid.UUID, 0)
+	for _, pg := range doc.pages {
+		if err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
+			ID:           pg.id,
+			CourseID:     courseID,
+			Title:        pg.title,
+			DisplayOrder: pg.displayOrder,
+			Presentation: pg.presentation,
+		}); err != nil {
+			return documentParts{}, err
+		}
+		pageIDs = append(pageIDs, pg.id)
+	}
+	if err := q.DeleteDocumentPagesNotIn(ctx, DeleteDocumentPagesNotInParams{CourseID: courseID, Column2: pageIDs}); err != nil {
+		return documentParts{}, err
+	}
+
+	for _, pg := range doc.pages {
+		for _, b := range pg.blocks {
+			contentID, questionID := blockResourceColumns(b)
+			if err := q.UpsertDocumentBlock(ctx, UpsertDocumentBlockParams{
+				ID:           b.id,
+				PageID:       b.pageID,
+				ContentID:    contentID,
+				QuestionID:   questionID,
+				DisplayOrder: b.displayOrder,
+				Required:     b.required,
+			}); err != nil {
+				return documentParts{}, err
+			}
+			blockIDs = append(blockIDs, b.id)
+		}
+	}
+	if err := q.DeleteDocumentBlocksNotIn(ctx, DeleteDocumentBlocksNotInParams{CourseID: courseID, Column2: blockIDs}); err != nil {
+		return documentParts{}, err
+	}
+
+	parts, err := readParts(ctx, q, courseID)
+	if err != nil {
+		return documentParts{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return documentParts{}, err
+	}
+	return parts, nil
+}
+
+// verifyResources rejects blocks that point at non-existent resources or at a
+// content row of the wrong type ("fake resource IDs").
+func verifyResources(ctx context.Context, q *Queries, doc normalizedDoc) error {
+	if err := checkContentType(ctx, q, doc.textResourceIDs, "TEXT"); err != nil {
+		return err
+	}
+	if err := checkContentType(ctx, q, doc.mediaResource, "MEDIA"); err != nil {
+		return err
+	}
+	ids := dedupeUUIDs(doc.questionIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	n, err := q.CountQuestionsByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	if int(n) != len(ids) {
+		return fmt.Errorf("%w: one or more question resources do not exist", ErrInvalidReference)
+	}
+	return nil
+}
+
+func checkContentType(ctx context.Context, q *Queries, raw []uuid.UUID, kind string) error {
+	ids := dedupeUUIDs(raw)
+	if len(ids) == 0 {
+		return nil
+	}
+	n, err := q.CountContentsByIDsAndType(ctx, CountContentsByIDsAndTypeParams{Column1: ids, Type: kind})
+	if err != nil {
+		return err
+	}
+	if int(n) != len(ids) {
+		return fmt.Errorf("%w: one or more %s resources do not exist", ErrInvalidReference, kind)
+	}
+	return nil
+}
+
+// readParts gathers the editor snapshot material for a course from the given
+// querier (used inside the save transaction and by the read path).
+func readParts(ctx context.Context, q *Queries, courseID uuid.UUID) (documentParts, error) {
+	header, err := q.GetCourseDocumentHeader(ctx, courseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return documentParts{}, ErrNotFound
+		}
+		return documentParts{}, err
+	}
+	pages, err := q.ListPagesForDocument(ctx, courseID)
+	if err != nil {
+		return documentParts{}, err
+	}
+	blocks, err := q.ListBlocksForDocument(ctx, courseID)
+	if err != nil {
+		return documentParts{}, err
+	}
+	contentIDs, questionIDs := collectReferenceIDs(pages, blocks)
+	var contents []Content
+	if len(contentIDs) > 0 {
+		if contents, err = q.ListContentsByIDs(ctx, contentIDs); err != nil {
+			return documentParts{}, err
+		}
+	}
+	var questions []ListQuestionsByIDsRow
+	var options []ListOptionsByQuestionIDsRow
+	if len(questionIDs) > 0 {
+		if questions, err = q.ListQuestionsByIDs(ctx, questionIDs); err != nil {
+			return documentParts{}, err
+		}
+		if options, err = q.ListOptionsByQuestionIDs(ctx, questionIDs); err != nil {
+			return documentParts{}, err
+		}
+	}
+	return documentParts{
+		header:   header,
+		pages:    pages,
+		blocks:   blocks,
+		contents: contents,
+		question: questions,
+		options:  options,
+	}, nil
+}
+
+func blockResourceColumns(b normalizedBlock) (content, question pgtype.UUID) {
+	id := pgtype.UUID{Bytes: b.resourceID, Valid: true}
+	if b.blockType == "QUESTION" {
+		return pgtype.UUID{}, id
+	}
+	return id, pgtype.UUID{}
+}
+
+func dedupeUUIDs(ids []uuid.UUID) []uuid.UUID {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	out := make([]uuid.UUID, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }

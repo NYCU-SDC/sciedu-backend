@@ -2,7 +2,10 @@ package materials
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 
 	"sciedu-backend/internal/auth"
@@ -15,8 +18,13 @@ import (
 	"go.uber.org/zap"
 )
 
+// maxSaveBodyBytes caps the save request body read into memory, a little above
+// the 5 MiB document limit to leave room for the envelope.
+const maxSaveBodyBytes = 6 * 1024 * 1024
+
 type HandlerService interface {
 	ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error)
+	SaveDocument(ctx context.Context, in SaveInput) (SaveResult, error)
 }
 
 type Handler struct {
@@ -66,9 +74,63 @@ func (h *Handler) ReadEditor(w http.ResponseWriter, r *http.Request) {
 	handlerutil.WriteJSONResponse(w, http.StatusOK, doc)
 }
 
-// SaveEditor atomically replaces the whole course document. Implemented in Phase 3.
+// SaveEditor atomically replaces the whole course document under an optimistic
+// revision lock, with Idempotency-Key replay.
 func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
-	h.notImplemented(w, r)
+	ctx := r.Context()
+	logger := logutil.WithContext(ctx, h.logger)
+
+	id, err := handlerutil.ParseUUID(r.PathValue("id"))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+	actorID, ok := auth.UserIDFromContext(ctx)
+	if !ok {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: missing authenticated actor", ErrInvalidInput), logger)
+		return
+	}
+	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", ErrInvalidInput), logger)
+		return
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSaveBodyBytes+1))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", ErrInvalidInput), logger)
+		return
+	}
+	if len(raw) > maxSaveBodyBytes {
+		h.problemWriter.WriteError(ctx, w, ErrDocumentTooLarge, logger)
+		return
+	}
+
+	var req saveRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: malformed request body", ErrInvalidInput), logger)
+		return
+	}
+
+	result, err := h.service.SaveDocument(ctx, SaveInput{
+		CourseID:       id,
+		ActorID:        actorID,
+		Method:         r.Method,
+		Path:           r.URL.Path,
+		IdempotencyKey: key,
+		RawBody:        raw,
+		Request:        req,
+	})
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(result.Status)
+	if _, err := w.Write(result.Body); err != nil {
+		logger.Warn("failed to write save response body")
+	}
 }
 
 // CopyCourse copies a course into an independent draft. Implemented in Phase 4.

@@ -2,6 +2,10 @@ package materials
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -62,4 +66,103 @@ func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorD
 		question: questions,
 		options:  options,
 	})
+}
+
+// SaveInput carries everything SaveDocument needs to replay idempotently and
+// write atomically: the idempotency scope (actor + method + path + key), the
+// raw body (for the replay fingerprint) and the parsed request.
+type SaveInput struct {
+	CourseID       uuid.UUID
+	ActorID        uuid.UUID
+	Method         string
+	Path           string
+	IdempotencyKey uuid.UUID
+	RawBody        []byte
+	Request        saveRequest
+}
+
+// SaveResult is the HTTP outcome: either a freshly committed save or a replayed
+// response from a previously completed same-key request.
+type SaveResult struct {
+	Status int
+	Body   []byte
+}
+
+// SaveDocument atomically replaces a course document. It claims the idempotency
+// key (replaying a completed response, or rejecting a reused/in-flight key),
+// enforces editability, validates the whole payload, writes the snapshot under
+// an optimistic revision lock, then records the response for future replays.
+func (s *Service) SaveDocument(ctx context.Context, in SaveInput) (SaveResult, error) {
+	fingerprint := fingerprintBody(in.RawBody)
+
+	record, claimed, err := s.store.ClaimIdempotencyKey(ctx, InsertIdempotencyRecordParams{
+		ActorID:            in.ActorID,
+		Method:             in.Method,
+		Path:               in.Path,
+		IdempotencyKey:     in.IdempotencyKey,
+		RequestFingerprint: fingerprint,
+	})
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if !claimed {
+		if record.RequestFingerprint != fingerprint {
+			return SaveResult{}, ErrIdempotencyKeyReused
+		}
+		if record.Status == "COMPLETED" {
+			return SaveResult{Status: int(record.ResponseStatus.Int32), Body: record.ResponseBody}, nil
+		}
+		return SaveResult{}, ErrRequestInProgress
+	}
+
+	result, err := s.runSave(ctx, in, record.ID)
+	if err != nil {
+		// Release the claim so the caller can retry with the same key.
+		if relErr := s.store.ReleaseIdempotencyKey(ctx, record.ID); relErr != nil {
+			s.logger.Warn("failed to release idempotency claim after save error")
+		}
+		return SaveResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID) (SaveResult, error) {
+	header, err := s.store.CourseDocumentHeader(ctx, in.CourseID)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if header.EditBlockedReason.Valid {
+		return SaveResult{}, ErrCourseNotEditable
+	}
+
+	doc, err := validateAndNormalize(in.Request.Document, header)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if len(in.RawBody) > maxDocumentBytes {
+		return SaveResult{}, ErrDocumentTooLarge
+	}
+
+	parts, err := s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, doc)
+	if err != nil {
+		return SaveResult{}, err
+	}
+
+	editorDoc, err := assembleDocument(parts)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	body, err := json.Marshal(editorDoc)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if err := s.store.CompleteIdempotencyRecord(ctx, recordID, http.StatusOK, body); err != nil {
+		return SaveResult{}, err
+	}
+	return SaveResult{Status: http.StatusOK, Body: body}, nil
+}
+
+func fingerprintBody(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
 }

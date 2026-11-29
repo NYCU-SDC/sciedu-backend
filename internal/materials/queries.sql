@@ -67,3 +67,65 @@ SELECT id, question_id, content, label
 FROM options
 WHERE question_id = ANY($1::uuid[])
 ORDER BY question_id, label;
+
+-- name: SaveCourseDocument :one
+-- Optimistic-locked metadata/presentation/preset write + revision bump in one
+-- statement. No row returned means the caller's expected revision was stale.
+UPDATE courses
+SET code = $3,
+    title = $4,
+    description = $5,
+    presentation = $6,
+    preset_selection = $7,
+    preset_id = $8,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $1 AND revision = $2
+RETURNING revision;
+
+-- name: UpsertDocumentPage :exec
+-- Insert or update a page by its client-supplied id. display_order is the array
+-- index; the deferrable unique constraint tolerates mid-transaction reorders.
+INSERT INTO pages (id, course_id, title, display_order, presentation, updated_at)
+VALUES ($1, $2, $3, $4, $5, now())
+ON CONFLICT (id) DO UPDATE
+SET course_id = EXCLUDED.course_id,
+    title = EXCLUDED.title,
+    display_order = EXCLUDED.display_order,
+    presentation = EXCLUDED.presentation,
+    updated_at = now();
+
+-- name: DeleteDocumentPagesNotIn :exec
+-- Removes the course's pages omitted from the new snapshot (cascades their blocks).
+DELETE FROM pages
+WHERE course_id = $1 AND id <> ALL($2::uuid[]);
+
+-- name: UpsertDocumentBlock :exec
+INSERT INTO page_blocks (id, page_id, content_id, question_id, display_order, required, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
+ON CONFLICT (id) DO UPDATE
+SET page_id = EXCLUDED.page_id,
+    content_id = EXCLUDED.content_id,
+    question_id = EXCLUDED.question_id,
+    display_order = EXCLUDED.display_order,
+    required = EXCLUDED.required,
+    updated_at = now();
+
+-- name: DeleteDocumentBlocksNotIn :exec
+-- Removes blocks omitted from the new snapshot across all of the course's pages.
+DELETE FROM page_blocks
+WHERE page_id IN (SELECT id FROM pages WHERE course_id = $1)
+  AND id <> ALL($2::uuid[]);
+
+-- name: CountContentsByIDsAndType :one
+-- Existence + type guard for referenced TEXT/MEDIA resources.
+SELECT count(*) FROM contents
+WHERE id = ANY($1::uuid[]) AND type = $2;
+
+-- name: CountQuestionsByIDs :one
+SELECT count(*) FROM questions
+WHERE id = ANY($1::uuid[]);
+
+-- name: DeleteIdempotencyRecord :exec
+-- Releases an in-progress claim when the owning request fails, so a retry can reclaim it.
+DELETE FROM idempotency_records WHERE id = $1;
