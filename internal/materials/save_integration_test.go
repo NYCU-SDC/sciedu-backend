@@ -157,6 +157,29 @@ func TestServiceSaveDocumentRevisionConflict(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRevisionConflict)
 }
 
+func (f saveFixture) emptyBody(expectedRevision int64) string {
+	return fmt.Sprintf(`{"expectedRevision":%d,"document":{"schemaVersion":2,"code":"save-%s","title":"Saved","presentation":{"version":2,"profile":"general","navigation":"stepper","chatAppearance":null},"pages":[]}}`,
+		expectedRevision, f.courseID.String()[:8])
+}
+
+func TestServiceSaveDocumentRejectsDeletedIDReuse(t *testing.T) {
+	pool := newMaterialsIntegrationPool(t)
+	f := seedSaveFixture(t, pool)
+	service := NewService(NewStore(pool), nil)
+
+	// Save the page (rev 1 -> 2).
+	_, err := service.SaveDocument(t.Context(), f.saveInput(t, f.body(1), uuid.New()))
+	require.NoError(t, err)
+
+	// Save an empty document (rev 2 -> 3): the page and its blocks are retired.
+	_, err = service.SaveDocument(t.Context(), f.saveInput(t, f.emptyBody(2), uuid.New()))
+	require.NoError(t, err)
+
+	// Re-introducing the retired page id is rejected.
+	_, err = service.SaveDocument(t.Context(), f.saveInput(t, f.body(3), uuid.New()))
+	assert.ErrorIs(t, err, ErrInvalidInput)
+}
+
 func TestServiceSaveDocumentKeyReused(t *testing.T) {
 	pool := newMaterialsIntegrationPool(t)
 	f := seedSaveFixture(t, pool)

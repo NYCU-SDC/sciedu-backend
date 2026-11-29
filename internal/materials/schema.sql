@@ -22,3 +22,12 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
 
 CREATE INDEX IF NOT EXISTS idempotency_records_created_at_idx
     ON idempotency_records (created_at);
+
+-- Retired page/block ids: a removed id must not be reused by a later save of
+-- the same course.
+CREATE TABLE IF NOT EXISTS course_retired_ids (
+    course_id  UUID NOT NULL REFERENCES courses (id) ON DELETE CASCADE,
+    retired_id UUID NOT NULL,
+    retired_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (course_id, retired_id)
+);

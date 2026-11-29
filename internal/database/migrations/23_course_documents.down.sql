@@ -1,3 +1,5 @@
+DROP TABLE IF EXISTS course_retired_ids;
+
 DROP TABLE IF EXISTS idempotency_records;
 
 ALTER TABLE pages

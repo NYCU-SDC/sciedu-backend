@@ -201,6 +201,12 @@ type Course struct {
 	UpdatedAt       pgtype.Timestamptz
 }
 
+type CourseRetiredID struct {
+	CourseID  uuid.UUID
+	RetiredID uuid.UUID
+	RetiredAt pgtype.Timestamptz
+}
+
 type Experiment struct {
 	ID               uuid.UUID
 	CreatedBy        uuid.UUID

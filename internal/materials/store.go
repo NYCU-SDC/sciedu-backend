@@ -159,6 +159,37 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		return documentParts{}, err
 	}
 
+	// Reuse-after-deletion guard: a page/block id retired by an earlier save of
+	// this course may not reappear. Node ids live in opaque JSONB and are
+	// regenerated freely, so they are not tracked here.
+	incomingSet := map[uuid.UUID]struct{}{}
+	incoming := make([]uuid.UUID, 0)
+	for _, pg := range doc.pages {
+		incomingSet[pg.id] = struct{}{}
+		incoming = append(incoming, pg.id)
+		for _, b := range pg.blocks {
+			incomingSet[b.id] = struct{}{}
+			incoming = append(incoming, b.id)
+		}
+	}
+	if len(incoming) > 0 {
+		reused, err := q.CountRetiredIDsInSet(ctx, CountRetiredIDsInSetParams{CourseID: courseID, Column2: incoming})
+		if err != nil {
+			return documentParts{}, err
+		}
+		if reused > 0 {
+			return documentParts{}, fmt.Errorf("%w: reuse of a deleted page or block id", ErrInvalidInput)
+		}
+	}
+	currentPages, err := q.ListCoursePageIDs(ctx, courseID)
+	if err != nil {
+		return documentParts{}, err
+	}
+	currentBlocks, err := q.ListCourseBlockIDs(ctx, courseID)
+	if err != nil {
+		return documentParts{}, err
+	}
+
 	description := pgText(doc.description)
 	presetID := pgText(doc.presetID)
 	if _, err := q.SaveCourseDocument(ctx, SaveCourseDocumentParams{
@@ -213,6 +244,24 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	}
 	if err := q.DeleteDocumentBlocksNotIn(ctx, DeleteDocumentBlocksNotInParams{CourseID: courseID, Column2: blockIDs}); err != nil {
 		return documentParts{}, err
+	}
+
+	// Retire ids that existed before this save but are absent from the new snapshot.
+	retired := make([]uuid.UUID, 0)
+	for _, id := range currentPages {
+		if _, kept := incomingSet[id]; !kept {
+			retired = append(retired, id)
+		}
+	}
+	for _, id := range currentBlocks {
+		if _, kept := incomingSet[id]; !kept {
+			retired = append(retired, id)
+		}
+	}
+	if len(retired) > 0 {
+		if err := q.RecordRetiredIDs(ctx, RecordRetiredIDsParams{CourseID: courseID, Column2: retired}); err != nil {
+			return documentParts{}, err
+		}
 	}
 
 	parts, err := readParts(ctx, q, courseID)
