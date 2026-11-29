@@ -248,29 +248,44 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 		return EditorDocument{}, err
 	}
 
+	editable, blockedReason := projectEditability(p.header)
 	doc := EditorDocument{
-		SchemaVersion: 2,
-		ID:            p.header.ID,
-		Revision:      p.header.Revision,
-		Code:          p.header.Code,
-		Title:         p.header.Title,
-		Status:        string(p.header.Status),
-		Presentation:  rawOrNull(p.header.Presentation),
-		Preset:        buildPresetState(p.header.PresetSelection, p.header.PresetID),
-		Pages:         pages,
-		Resources:     res,
-		Editable:      !p.header.EditBlockedReason.Valid,
-		CreatedAt:     p.header.CreatedAt.Time,
-		UpdatedAt:     p.header.UpdatedAt.Time,
+		SchemaVersion:     2,
+		ID:                p.header.ID,
+		Revision:          p.header.Revision,
+		Code:              p.header.Code,
+		Title:             p.header.Title,
+		Status:            string(p.header.Status),
+		Presentation:      rawOrNull(p.header.Presentation),
+		Preset:            buildPresetState(p.header.PresetSelection, p.header.PresetID),
+		Pages:             pages,
+		Resources:         res,
+		Editable:          editable,
+		EditBlockedReason: blockedReason,
+		CreatedAt:         p.header.CreatedAt.Time,
+		UpdatedAt:         p.header.UpdatedAt.Time,
 	}
 	if p.header.Description.Valid {
 		doc.Description = &p.header.Description.String
 	}
-	if p.header.EditBlockedReason.Valid {
-		reason := p.header.EditBlockedReason.String
-		doc.EditBlockedReason = &reason
-	}
 	return doc, nil
+}
+
+// projectEditability derives the editor's editable flag and editBlockedReason
+// from the authoritative course usage evidence owned by TE-03
+// (courses.usage_state: NEVER_USED / USED / UNCONFIRMED), per the data-contract
+// mapping:
+//
+//	NEVER_USED  -> editable=true,  reason=nil
+//	USED        -> editable=false, reason="FORMALLY_USED"
+//	UNCONFIRMED -> editable=false, reason="LEGACY_USAGE_UNCONFIRMED"
+//
+// That column is not in this schema yet (TE-03 owns its migration), so until it
+// lands this projects NEVER_USED and the protection lock stays inert. The write
+// side (who sets usage_state) is the experiment lifecycle, not this ticket.
+func projectEditability(_ Course) (editable bool, blockedReason *string) {
+	// TODO(TE-03): read courses.usage_state and map it here.
+	return true, nil
 }
 
 func buildResources(

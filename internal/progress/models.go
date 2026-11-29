@@ -188,18 +188,17 @@ type CorrectAnswer struct {
 }
 
 type Course struct {
-	ID                uuid.UUID
-	Code              string
-	Title             string
-	Description       pgtype.Text
-	Status            CourseStatus
-	Revision          int64
-	Presentation      []byte
-	PresetSelection   string
-	PresetID          pgtype.Text
-	EditBlockedReason pgtype.Text
-	CreatedAt         pgtype.Timestamptz
-	UpdatedAt         pgtype.Timestamptz
+	ID              uuid.UUID
+	Code            string
+	Title           string
+	Description     pgtype.Text
+	Status          CourseStatus
+	Revision        int64
+	Presentation    []byte
+	PresetSelection string
+	PresetID        pgtype.Text
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
 }
 
 type Experiment struct {

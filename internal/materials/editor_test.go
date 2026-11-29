@@ -105,19 +105,21 @@ func TestAssembleDocumentSelectedPresetStubsAvailability(t *testing.T) {
 	assert.Equal(t, "AVAILABLE", *doc.Preset.Availability)
 }
 
-func TestAssembleDocumentReportsEditBlocked(t *testing.T) {
+func TestAssembleDocumentEditabilitySeam(t *testing.T) {
+	// Editability is projected from TE-03's courses.usage_state, which is not in
+	// this schema yet, so the seam currently reports editable (lock inert).
+	// When usage_state lands, projectEditability drives the USED/UNCONFIRMED
+	// blocked cases.
 	doc, err := assembleDocument(documentParts{
 		header: Course{
-			ID:                uuid.New(),
-			Presentation:      []byte(`{"version":2}`),
-			PresetSelection:   "UNSELECTED",
-			EditBlockedReason: pgtype.Text{String: "FORMALLY_USED", Valid: true},
+			ID:              uuid.New(),
+			Presentation:    []byte(`{"version":2}`),
+			PresetSelection: "UNSELECTED",
 		},
 	})
 	require.NoError(t, err)
-	assert.False(t, doc.Editable)
-	require.NotNil(t, doc.EditBlockedReason)
-	assert.Equal(t, "FORMALLY_USED", *doc.EditBlockedReason)
+	assert.True(t, doc.Editable)
+	assert.Nil(t, doc.EditBlockedReason)
 }
 
 func TestAssembleDocumentMissingContentReferenceFails(t *testing.T) {

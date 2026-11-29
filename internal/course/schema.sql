@@ -10,7 +10,6 @@ CREATE TABLE courses (
     presentation JSONB,
     preset_selection TEXT NOT NULL DEFAULT 'UNSELECTED',
     preset_id TEXT,
-    edit_blocked_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT courses_code_not_empty CHECK (btrim(code) <> ''),
@@ -22,10 +21,7 @@ CREATE TABLE courses (
         CHECK (
             (preset_selection = 'SELECTED' AND preset_id IS NOT NULL)
             OR (preset_selection <> 'SELECTED' AND preset_id IS NULL)
-        ),
-    CONSTRAINT courses_edit_blocked_reason_valid
-        CHECK (edit_blocked_reason IS NULL
-            OR edit_blocked_reason IN ('FORMALLY_USED', 'LEGACY_USAGE_UNCONFIRMED'))
+        )
 );
 
 CREATE UNIQUE INDEX courses_code_lower_unique

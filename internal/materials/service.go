@@ -131,7 +131,7 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	if err != nil {
 		return SaveResult{}, err
 	}
-	if header.EditBlockedReason.Valid {
+	if editable, _ := projectEditability(header); !editable {
 		return SaveResult{}, ErrCourseNotEditable
 	}
 

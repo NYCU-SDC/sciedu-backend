@@ -78,7 +78,6 @@ func TestStoreNewCourseStartsAtRevisionOne(t *testing.T) {
 	assert.Equal(t, int64(1), course.Revision)
 	assert.Equal(t, "UNSELECTED", course.PresetSelection)
 	assert.False(t, course.PresetID.Valid)
-	assert.False(t, course.EditBlockedReason.Valid)
 }
 
 func TestStoreCourseDocumentHeaderMissingReturnsNotFound(t *testing.T) {

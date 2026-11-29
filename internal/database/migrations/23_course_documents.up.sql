@@ -5,8 +5,7 @@ ALTER TABLE courses
     ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1,
     ADD COLUMN IF NOT EXISTS presentation JSONB,
     ADD COLUMN IF NOT EXISTS preset_selection TEXT NOT NULL DEFAULT 'UNSELECTED',
-    ADD COLUMN IF NOT EXISTS preset_id TEXT,
-    ADD COLUMN IF NOT EXISTS edit_blocked_reason TEXT;
+    ADD COLUMN IF NOT EXISTS preset_id TEXT;
 
 ALTER TABLE courses
     ADD CONSTRAINT courses_revision_positive CHECK (revision >= 1),
@@ -16,10 +15,7 @@ ALTER TABLE courses
         CHECK (
             (preset_selection = 'SELECTED' AND preset_id IS NOT NULL)
             OR (preset_selection <> 'SELECTED' AND preset_id IS NULL)
-        ),
-    ADD CONSTRAINT courses_edit_blocked_reason_valid
-        CHECK (edit_blocked_reason IS NULL
-            OR edit_blocked_reason IN ('FORMALLY_USED', 'LEGACY_USAGE_UNCONFIRMED'));
+        );
 
 ALTER TABLE pages
     ADD COLUMN IF NOT EXISTS presentation JSONB;
