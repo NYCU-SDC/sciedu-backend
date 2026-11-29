@@ -184,6 +184,9 @@ func (s *Service) Update(ctx context.Context, params UpdateParams) (Record, erro
 
 	record, err := s.repo.Update(ctx, params)
 	if err != nil {
+		if errors.Is(err, ErrEditorDocumentRequired) {
+			return Record{}, err
+		}
 		return Record{}, databaseutil.WrapDBErrorWithKeyValue(err, "courses", "id", params.ID.String(), s.logger, "update course")
 	}
 	return record, nil

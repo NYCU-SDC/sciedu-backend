@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -43,12 +44,18 @@ type UpdateParams struct {
 	Description *string
 }
 
+type transactionDB interface {
+	DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 type Store struct {
 	queries *Queries
+	db      transactionDB
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{queries: New(pool)}
+	return &Store{queries: New(pool), db: pool}
 }
 
 func (s *Store) Create(ctx context.Context, params CreateParams) (Record, error) {
@@ -118,14 +125,38 @@ func (s *Store) CourseForStudent(ctx context.Context, studentID, courseID uuid.U
 	}, nil
 }
 
+// Update changes course metadata. A native-v2 course rejects legacy metadata
+// edits (ErrEditorDocumentRequired); a legacy course bumps its revision in the
+// same transaction so v2 readers observe the change.
 func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error) {
-	row, err := s.queries.UpdateCourse(ctx, UpdateCourseParams{
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Record{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+
+	isV2, err := q.CourseHasPresentation(ctx, params.ID)
+	if err != nil {
+		return Record{}, err
+	}
+	if isV2 {
+		return Record{}, ErrEditorDocumentRequired
+	}
+
+	row, err := q.UpdateCourse(ctx, UpdateCourseParams{
 		Code:        params.Code,
 		Title:       params.Title,
 		Description: pgTextFromPtr(params.Description),
 		ID:          params.ID,
 	})
 	if err != nil {
+		return Record{}, err
+	}
+	if err := q.BumpCourseRevision(ctx, params.ID); err != nil {
+		return Record{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return Record{}, err
 	}
 	return toRecord(GetCourseByIDRow(row)), nil

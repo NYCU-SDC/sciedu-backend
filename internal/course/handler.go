@@ -102,6 +102,13 @@ func NewHandler(service *Service, publisher StatusPublisher, logger *zap.Logger)
 			switch {
 			case errors.Is(err, errInvalidCoursePayload), errors.Is(err, io.EOF), errors.As(err, &syntaxErr), errors.As(err, &typeErr):
 				return problemutil.NewValidateProblem(err.Error())
+			case errors.Is(err, ErrEditorDocumentRequired):
+				return problemutil.Problem{
+					Title:  "Editor Document Required",
+					Status: http.StatusConflict,
+					Type:   "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED",
+					Detail: "this course uses the v2 document model; edit it through the editor",
+				}
 			case errors.Is(err, databaseutil.ErrUniqueViolation):
 				return problemutil.Problem{
 					Title:  "Conflict",

@@ -185,6 +185,7 @@ func TestHandlerUpdateCourse(t *testing.T) {
 		{name: "rejects malformed id", path: "/api/courses/nope", body: `{"code":"BIO102","title":"Advanced Biology"}`, wantCode: http.StatusBadRequest},
 		{name: "rejects missing title", path: "/api/courses/" + id.String(), body: `{"code":"BIO102"}`, wantCode: http.StatusBadRequest},
 		{name: "returns not found", path: "/api/courses/" + id.String(), body: `{"code":"BIO102","title":"Advanced Biology"}`, updateFn: func(context.Context, UpdateParams) (Record, error) { return Record{}, pgx.ErrNoRows }, wantCode: http.StatusNotFound},
+		{name: "rejects metadata edit on a v2 course", path: "/api/courses/" + id.String(), body: `{"code":"BIO102","title":"Advanced Biology"}`, updateFn: func(context.Context, UpdateParams) (Record, error) { return Record{}, ErrEditorDocumentRequired }, wantCode: http.StatusConflict},
 	}
 
 	for _, tt := range tests {
