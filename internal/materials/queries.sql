@@ -145,3 +145,13 @@ INSERT INTO options (id, question_id, content, label) VALUES ($1, $2, $3, $4);
 -- name: CountCorrectAnswersByQuestionIDs :one
 -- Non-zero means the source had graded answers, which the copy deliberately drops.
 SELECT count(*) FROM correct_answers WHERE question_id = ANY($1::uuid[]);
+
+-- name: SetCourseStatus :one
+-- Optimistic-locked status transition + revision bump. No row means a stale
+-- expected revision.
+UPDATE courses
+SET status = $3,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $1 AND revision = $2
+RETURNING revision;

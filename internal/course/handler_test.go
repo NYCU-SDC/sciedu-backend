@@ -28,7 +28,7 @@ func newCourseHandler(repo *fakeRepository) *Handler {
 }
 
 func newCourseHandlerWithAuthorization(repo *fakeRepository, roles auth.RoleQuerier, access StudentCourseAccessChecker) *Handler {
-	return NewHandler(NewService(repo, roles, access, nil), nil)
+	return NewHandler(NewService(repo, roles, access, nil), nil, nil)
 }
 
 func handlerMux(handler *Handler) *http.ServeMux {

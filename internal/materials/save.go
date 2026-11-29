@@ -57,12 +57,13 @@ type blockInput struct {
 // modelling the full discriminated union. The node tree itself is stored as
 // opaque JSONB passthrough.
 type pageNodeLite struct {
-	ID         uuid.UUID       `json:"id"`
-	Kind       string          `json:"kind"`
-	Display    string          `json:"display"`
-	BlockID    *uuid.UUID      `json:"blockId"`
-	References []answerRefLite `json:"references"`
-	Children   []pageNodeLite  `json:"children"`
+	ID           uuid.UUID       `json:"id"`
+	Kind         string          `json:"kind"`
+	Display      string          `json:"display"`
+	BlockID      *uuid.UUID      `json:"blockId"`
+	SimulationID string          `json:"simulationId"`
+	References   []answerRefLite `json:"references"`
+	Children     []pageNodeLite  `json:"children"`
 }
 
 type answerRefLite struct {

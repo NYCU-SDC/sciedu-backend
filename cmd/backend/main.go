@@ -115,9 +115,12 @@ func main() {
 	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger)
 	experimentHandler := experiment.NewHandler(experimentService, logger)
 
+	materialsStore := materials.NewStore(pool)
+	materialsService := materials.NewService(materialsStore, logger)
+
 	courseStore := course.NewStore(pool)
 	courseService := course.NewService(courseStore, authStore, courseStore, logger)
-	courseHandler := course.NewHandler(courseService, logger)
+	courseHandler := course.NewHandler(courseService, materialsService, logger)
 
 	pageStore := page.NewStore(pool)
 	blockService := page.NewBlockService(pageStore, pageStore, contentService, questionService, logger)
@@ -131,8 +134,6 @@ func main() {
 	progressService := progress.NewService(progressStore, experimentStore, &progressCourseAccess{courseStore}, nil, logger)
 	progressHandler := progress.NewHandler(progressService, logger)
 
-	materialsStore := materials.NewStore(pool)
-	materialsService := materials.NewService(materialsStore, logger)
 	materialsHandler := materials.NewHandler(materialsService, logger)
 
 	// Health check route

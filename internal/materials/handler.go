@@ -188,6 +188,12 @@ func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ProblemMapping exposes the materials problem mapping so other packages (e.g.
+// the course status handler) can render v2 business errors consistently.
+func ProblemMapping(err error) problemutil.Problem {
+	return materialsProblemMapping(err)
+}
+
 func materialsProblemMapping(err error) problemutil.Problem {
 	urn := func(status int, title, kind, detail string) problemutil.Problem {
 		return problemutil.Problem{Title: title, Status: status, Type: kind, Detail: detail}

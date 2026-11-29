@@ -346,6 +346,63 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUI
 	return parts, hadCorrectAnswers, nil
 }
 
+// SetStatus transitions a v2 course's status under an optimistic revision lock,
+// running validate against the same-transaction snapshot before the write so
+// publication checks and the status change commit together. A stale expected
+// revision returns ErrRevisionConflict; a legacy course returns
+// ErrUnsupportedVersion.
+func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevision int64, target CourseStatus, validate func(documentParts) ([]warning, error)) (Course, []warning, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Course{}, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+
+	parts, err := readParts(ctx, q, courseID)
+	if err != nil {
+		return Course{}, nil, err
+	}
+	if len(parts.header.Presentation) == 0 {
+		return Course{}, nil, ErrUnsupportedVersion
+	}
+
+	warnings, err := validate(parts)
+	if err != nil {
+		return Course{}, nil, err
+	}
+
+	newRevision, err := q.SetCourseStatus(ctx, SetCourseStatusParams{
+		ID:       courseID,
+		Revision: expectedRevision,
+		Status:   target,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Course{}, nil, ErrRevisionConflict
+		}
+		return Course{}, nil, err
+	}
+
+	header := parts.header
+	header.Status = target
+	header.Revision = newRevision
+	if err := tx.Commit(ctx); err != nil {
+		return Course{}, nil, err
+	}
+	return header, warnings, nil
+}
+
+// NativeV2Presentation reports whether a course has a persisted v2 presentation
+// (vs legacy). ErrNotFound if the course does not exist.
+func (s *Store) NativeV2Presentation(ctx context.Context, courseID uuid.UUID) (bool, error) {
+	header, err := s.CourseDocumentHeader(ctx, courseID)
+	if err != nil {
+		return false, err
+	}
+	return len(header.Presentation) > 0, nil
+}
+
 // copyQuestions duplicates each source question and its options under fresh ids
 // (filling questionMap in place) and reports whether any source question had a
 // correct answer, which is intentionally not copied.
