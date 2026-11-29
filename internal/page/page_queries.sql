@@ -26,6 +26,14 @@ RETURNING id, course_id, title, display_order, presentation, created_at, updated
 DELETE FROM pages
 WHERE id = $1;
 
+-- name: CourseHasPresentation :one
+-- True when the course is a native v2 document (edits must go through the editor).
+SELECT (presentation IS NOT NULL)::boolean AS has_presentation FROM courses WHERE id = $1;
+
+-- name: BumpCourseRevision :exec
+-- Advances a course's revision so v2 readers observe a legacy mutation.
+UPDATE courses SET revision = revision + 1, updated_at = NOW() WHERE id = $1;
+
 -- name: LockCourseForPageReorder :one
 -- The foreign key check for a concurrent Page insert takes a key-share lock on
 -- this Course row. FOR UPDATE conflicts with that lock and freezes membership

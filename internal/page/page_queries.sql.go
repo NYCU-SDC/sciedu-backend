@@ -11,6 +11,28 @@ import (
 	"github.com/google/uuid"
 )
 
+const bumpCourseRevision = `-- name: BumpCourseRevision :exec
+UPDATE courses SET revision = revision + 1, updated_at = NOW() WHERE id = $1
+`
+
+// Advances a course's revision so v2 readers observe a legacy mutation.
+func (q *Queries) BumpCourseRevision(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, bumpCourseRevision, id)
+	return err
+}
+
+const courseHasPresentation = `-- name: CourseHasPresentation :one
+SELECT (presentation IS NOT NULL)::boolean AS has_presentation FROM courses WHERE id = $1
+`
+
+// True when the course is a native v2 document (edits must go through the editor).
+func (q *Queries) CourseHasPresentation(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, courseHasPresentation, id)
+	var has_presentation bool
+	err := row.Scan(&has_presentation)
+	return has_presentation, err
+}
+
 const createPage = `-- name: CreatePage :one
 INSERT INTO pages (course_id, title, display_order)
 VALUES ($1, $2, $3)
