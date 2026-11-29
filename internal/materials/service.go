@@ -166,3 +166,82 @@ func fingerprintBody(body []byte) string {
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
 }
+
+// CopyInput carries the idempotency scope plus the copy request for CopyDocument.
+type CopyInput struct {
+	SourceID       uuid.UUID
+	ActorID        uuid.UUID
+	Method         string
+	Path           string
+	IdempotencyKey uuid.UUID
+	RawBody        []byte
+	Request        copyRequest
+}
+
+// CopyDocument copies a source course into a new independent DRAFT, with
+// Idempotency-Key replay. On success it returns 201 with the new document; a
+// completed same-key request replays the original 201.
+func (s *Service) CopyDocument(ctx context.Context, in CopyInput) (SaveResult, error) {
+	fingerprint := fingerprintBody(in.RawBody)
+
+	record, claimed, err := s.store.ClaimIdempotencyKey(ctx, InsertIdempotencyRecordParams{
+		ActorID:            in.ActorID,
+		Method:             in.Method,
+		Path:               in.Path,
+		IdempotencyKey:     in.IdempotencyKey,
+		RequestFingerprint: fingerprint,
+	})
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if !claimed {
+		if record.RequestFingerprint != fingerprint {
+			return SaveResult{}, ErrIdempotencyKeyReused
+		}
+		if record.Status == "COMPLETED" {
+			return SaveResult{Status: int(record.ResponseStatus.Int32), Body: record.ResponseBody}, nil
+		}
+		return SaveResult{}, ErrRequestInProgress
+	}
+
+	result, err := s.runCopy(ctx, in, record.ID)
+	if err != nil {
+		if relErr := s.store.ReleaseIdempotencyKey(ctx, record.ID); relErr != nil {
+			s.logger.Warn("failed to release idempotency claim after copy error")
+		}
+		return SaveResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) runCopy(ctx context.Context, in CopyInput, recordID uuid.UUID) (SaveResult, error) {
+	if err := in.Request.validate(); err != nil {
+		return SaveResult{}, err
+	}
+
+	newCourseID := uuid.New()
+	parts, hadCorrectAnswers, err := s.store.CopyDocument(ctx, in.SourceID, newCourseID, in.Request)
+	if err != nil {
+		return SaveResult{}, err
+	}
+
+	doc, err := assembleDocument(parts)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if hadCorrectAnswers {
+		doc.Warnings = append(doc.Warnings, warning{
+			Code:    "CORRECT_ANSWER_NOT_COPIED",
+			Message: "correct answers are not included in copied courses",
+		})
+	}
+
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if err := s.store.CompleteIdempotencyRecord(ctx, recordID, http.StatusCreated, body); err != nil {
+		return SaveResult{}, err
+	}
+	return SaveResult{Status: http.StatusCreated, Body: body}, nil
+}

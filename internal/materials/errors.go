@@ -13,6 +13,7 @@ var (
 	ErrEditorDocumentRequired = errors.New("editor document required")
 	ErrIdempotencyKeyReused   = errors.New("idempotency key reused")
 	ErrRequestInProgress      = errors.New("request in progress")
+	ErrCodeConflict           = errors.New("course code already in use")
 
 	// 413
 	ErrDocumentTooLarge = errors.New("document too large")

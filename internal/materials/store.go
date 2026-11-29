@@ -225,6 +225,171 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	return parts, nil
 }
 
+// CopyDocument copies a source course's consistent snapshot into a brand-new
+// unlocked DRAFT at revision 1. All page/block/node/question/option ids are
+// regenerated and answer references remapped; immutable TEXT/MEDIA content is
+// shared. Student answers, progress, experiment links, chats and correct answers
+// are never copied. It reports whether the source had graded answers so the
+// caller can attach a CORRECT_ANSWER_NOT_COPIED warning. A stale expected source
+// revision returns ErrRevisionConflict; a duplicate code returns ErrCodeConflict.
+func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUID, req copyRequest) (documentParts, bool, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return documentParts{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+
+	header, err := q.GetCourseDocumentHeader(ctx, sourceID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return documentParts{}, false, ErrNotFound
+		}
+		return documentParts{}, false, err
+	}
+	if len(header.Presentation) == 0 {
+		// Legacy source: projection/conversion is deferred.
+		return documentParts{}, false, ErrUnsupportedVersion
+	}
+	if header.Revision != req.ExpectedSourceRevision {
+		return documentParts{}, false, ErrRevisionConflict
+	}
+
+	pages, err := q.ListPagesForDocument(ctx, sourceID)
+	if err != nil {
+		return documentParts{}, false, err
+	}
+	blocks, err := q.ListBlocksForDocument(ctx, sourceID)
+	if err != nil {
+		return documentParts{}, false, err
+	}
+
+	maps := idMaps{
+		page:  make(map[uuid.UUID]uuid.UUID, len(pages)),
+		block: make(map[uuid.UUID]uuid.UUID, len(blocks)),
+	}
+	for _, pg := range pages {
+		maps.page[pg.ID] = uuid.New()
+	}
+	questionMap := map[uuid.UUID]uuid.UUID{}
+	for _, b := range blocks {
+		maps.block[b.ID] = uuid.New()
+		if b.QuestionID.Valid {
+			questionMap[uuid.UUID(b.QuestionID.Bytes)] = uuid.Nil
+		}
+	}
+
+	hadCorrectAnswers, err := s.copyQuestions(ctx, q, questionMap)
+	if err != nil {
+		return documentParts{}, false, err
+	}
+
+	if err := q.InsertCopiedCourse(ctx, InsertCopiedCourseParams{
+		ID:              newCourseID,
+		Code:            req.Code,
+		Title:           req.Title,
+		Description:     header.Description,
+		Presentation:    header.Presentation,
+		PresetSelection: header.PresetSelection,
+		PresetID:        header.PresetID,
+	}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolationCode {
+			return documentParts{}, false, ErrCodeConflict
+		}
+		return documentParts{}, false, err
+	}
+
+	for _, pg := range pages {
+		remapped, err := remapPagePresentation(pg.Presentation, maps)
+		if err != nil {
+			return documentParts{}, false, err
+		}
+		if err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
+			ID:           maps.page[pg.ID],
+			CourseID:     newCourseID,
+			Title:        pg.Title,
+			DisplayOrder: pg.DisplayOrder,
+			Presentation: remapped,
+		}); err != nil {
+			return documentParts{}, false, err
+		}
+	}
+
+	for _, b := range blocks {
+		var contentID, questionID pgtype.UUID
+		if b.ContentID.Valid {
+			contentID = b.ContentID // shared immutable content
+		}
+		if b.QuestionID.Valid {
+			questionID = pgtype.UUID{Bytes: questionMap[uuid.UUID(b.QuestionID.Bytes)], Valid: true}
+		}
+		if err := q.UpsertDocumentBlock(ctx, UpsertDocumentBlockParams{
+			ID:           maps.block[b.ID],
+			PageID:       maps.page[b.PageID],
+			ContentID:    contentID,
+			QuestionID:   questionID,
+			DisplayOrder: b.DisplayOrder,
+			Required:     b.Required,
+		}); err != nil {
+			return documentParts{}, false, err
+		}
+	}
+
+	parts, err := readParts(ctx, q, newCourseID)
+	if err != nil {
+		return documentParts{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return documentParts{}, false, err
+	}
+	return parts, hadCorrectAnswers, nil
+}
+
+// copyQuestions duplicates each source question and its options under fresh ids
+// (filling questionMap in place) and reports whether any source question had a
+// correct answer, which is intentionally not copied.
+func (s *Store) copyQuestions(ctx context.Context, q *Queries, questionMap map[uuid.UUID]uuid.UUID) (bool, error) {
+	if len(questionMap) == 0 {
+		return false, nil
+	}
+	sourceIDs := make([]uuid.UUID, 0, len(questionMap))
+	for id := range questionMap {
+		sourceIDs = append(sourceIDs, id)
+	}
+
+	questions, err := q.ListQuestionsByIDs(ctx, sourceIDs)
+	if err != nil {
+		return false, err
+	}
+	options, err := q.ListOptionsByQuestionIDs(ctx, sourceIDs)
+	if err != nil {
+		return false, err
+	}
+	correctCount, err := q.CountCorrectAnswersByQuestionIDs(ctx, sourceIDs)
+	if err != nil {
+		return false, err
+	}
+
+	for _, src := range questions {
+		newID := uuid.New()
+		questionMap[src.ID] = newID
+		if err := q.InsertCopiedQuestion(ctx, InsertCopiedQuestionParams{ID: newID, Content: src.Content, Type: src.Type}); err != nil {
+			return false, err
+		}
+	}
+	for _, opt := range options {
+		newQ, ok := questionMap[opt.QuestionID]
+		if !ok || newQ == uuid.Nil {
+			return false, fmt.Errorf("%w: option references uncopied question %s", ErrInvalidReference, opt.QuestionID)
+		}
+		if err := q.InsertCopiedOption(ctx, InsertCopiedOptionParams{ID: uuid.New(), QuestionID: newQ, Content: opt.Content, Label: opt.Label}); err != nil {
+			return false, err
+		}
+	}
+	return correctCount > 0, nil
+}
+
 // verifyResources rejects blocks that point at non-existent resources or at a
 // content row of the wrong type ("fake resource IDs").
 func verifyResources(ctx context.Context, q *Queries, doc normalizedDoc) error {

@@ -36,8 +36,16 @@ type EditorDocument struct {
 	Resources         resources       `json:"resources"`
 	Editable          bool            `json:"editable"`
 	EditBlockedReason *string         `json:"editBlockedReason"`
+	Warnings          []warning       `json:"warnings,omitempty"`
 	CreatedAt         time.Time       `json:"createdAt"`
 	UpdatedAt         time.Time       `json:"updatedAt"`
+}
+
+// warning is a non-fatal note attached to an editor document (e.g. a copy that
+// deliberately dropped correct answers). Warnings never mean the op failed.
+type warning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type presetState struct {

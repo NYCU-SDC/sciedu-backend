@@ -25,6 +25,7 @@ const maxSaveBodyBytes = 6 * 1024 * 1024
 type HandlerService interface {
 	ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error)
 	SaveDocument(ctx context.Context, in SaveInput) (SaveResult, error)
+	CopyDocument(ctx context.Context, in CopyInput) (SaveResult, error)
 }
 
 type Handler struct {
@@ -133,15 +134,58 @@ func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// CopyCourse copies a course into an independent draft. Implemented in Phase 4.
+// CopyCourse copies a course into a new independent DRAFT, with Idempotency-Key
+// replay. Returns 201 with the new EditorDocument.
 func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
-	h.notImplemented(w, r)
-}
-
-func (h *Handler) notImplemented(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
-	h.problemWriter.WriteError(ctx, w, ErrNotImplemented, logger)
+
+	id, err := handlerutil.ParseUUID(r.PathValue("id"))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+	actorID, ok := auth.UserIDFromContext(ctx)
+	if !ok {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: missing authenticated actor", ErrInvalidInput), logger)
+		return
+	}
+	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", ErrInvalidInput), logger)
+		return
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSaveBodyBytes+1))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", ErrInvalidInput), logger)
+		return
+	}
+	var req copyRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: malformed request body", ErrInvalidInput), logger)
+		return
+	}
+
+	result, err := h.service.CopyDocument(ctx, CopyInput{
+		SourceID:       id,
+		ActorID:        actorID,
+		Method:         r.Method,
+		Path:           r.URL.Path,
+		IdempotencyKey: key,
+		RawBody:        raw,
+		Request:        req,
+	})
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(result.Status)
+	if _, err := w.Write(result.Body); err != nil {
+		logger.Warn("failed to write copy response body")
+	}
 }
 
 func materialsProblemMapping(err error) problemutil.Problem {
@@ -168,6 +212,9 @@ func materialsProblemMapping(err error) problemutil.Problem {
 		return urn(http.StatusConflict, "Idempotency Key Reused", "urn:sciedu:problem:IDEMPOTENCY_KEY_REUSED", err.Error())
 	case errors.Is(err, ErrRequestInProgress):
 		return urn(http.StatusConflict, "Request In Progress", "urn:sciedu:problem:REQUEST_IN_PROGRESS", err.Error())
+	case errors.Is(err, ErrCodeConflict):
+		return urn(http.StatusConflict, "Conflict",
+			"https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409", err.Error())
 
 	case errors.Is(err, ErrDocumentTooLarge):
 		return urn(http.StatusRequestEntityTooLarge, "Document Too Large", "urn:sciedu:problem:DOCUMENT_TOO_LARGE", err.Error())

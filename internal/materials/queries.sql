@@ -129,3 +129,19 @@ WHERE id = ANY($1::uuid[]);
 -- name: DeleteIdempotencyRecord :exec
 -- Releases an in-progress claim when the owning request fails, so a retry can reclaim it.
 DELETE FROM idempotency_records WHERE id = $1;
+
+-- name: InsertCopiedCourse :exec
+-- Creates the copy as a fresh unlocked DRAFT at revision 1. A duplicate code
+-- (case-insensitive unique index) surfaces as a unique violation.
+INSERT INTO courses (id, code, title, description, status, revision, presentation, preset_selection, preset_id, edit_blocked_reason)
+VALUES ($1, $2, $3, $4, 'DRAFT', 1, $5, $6, $7, NULL);
+
+-- name: InsertCopiedQuestion :exec
+INSERT INTO questions (id, content, type) VALUES ($1, $2, $3);
+
+-- name: InsertCopiedOption :exec
+INSERT INTO options (id, question_id, content, label) VALUES ($1, $2, $3, $4);
+
+-- name: CountCorrectAnswersByQuestionIDs :one
+-- Non-zero means the source had graded answers, which the copy deliberately drops.
+SELECT count(*) FROM correct_answers WHERE question_id = ANY($1::uuid[]);
