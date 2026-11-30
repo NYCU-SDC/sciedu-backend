@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
     request_fingerprint TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'IN_PROGRESS',
     response_status     INT,
-    response_body       JSONB,
+    response_body       BYTEA, -- exact response bytes for verbatim idempotent replay
+
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT idempotency_records_status_valid
