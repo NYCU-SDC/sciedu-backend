@@ -125,9 +125,8 @@ func (s *Store) CourseForStudent(ctx context.Context, studentID, courseID uuid.U
 	}, nil
 }
 
-// Update changes course metadata. A native-v2 course rejects legacy metadata
-// edits (ErrEditorDocumentRequired); a legacy course bumps its revision in the
-// same transaction so v2 readers observe the change.
+// Update rejects metadata edits on a v2 course (ErrEditorDocumentRequired) and
+// bumps a legacy course's revision in the same transaction.
 func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {

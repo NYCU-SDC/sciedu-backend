@@ -106,10 +106,7 @@ func TestAssembleDocumentSelectedPresetLeavesAvailabilityToService(t *testing.T)
 }
 
 func TestAssembleDocumentEditabilitySeam(t *testing.T) {
-	// Editability is projected from TE-03's courses.usage_state, which is not in
-	// this schema yet, so the seam currently reports editable (lock inert).
-	// When usage_state lands, projectEditability drives the USED/UNCONFIRMED
-	// blocked cases.
+	// usage_state isn't in the schema yet, so the seam reports editable.
 	doc, err := assembleDocument(documentParts{
 		header: Course{
 			ID:              uuid.New(),

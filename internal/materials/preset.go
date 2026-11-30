@@ -2,27 +2,22 @@ package materials
 
 import "context"
 
-// PresetCatalog validates preset ids against the SciLLM environment directory.
-// Lookup reports whether the id is present (available) in the catalog; a non-nil
-// error means the catalog could not be consulted and the selection is
-// unverifiable.
+// PresetCatalog validates preset ids; a non-nil error means the catalog is unreachable.
 type PresetCatalog interface {
 	Lookup(ctx context.Context, presetID string) (available bool, err error)
 }
 
-// unreachablePresetCatalog is the default until the SciLLM catalog is wired. It
-// reports every lookup as unverifiable, so a first or changed preset selection
-// returns 503 rather than pretending verification passed.
+// unreachablePresetCatalog is the default until the SciLLM catalog is wired: it
+// never verifies, so a first/changed preset returns 503 instead of pretending.
 type unreachablePresetCatalog struct{}
 
 func (unreachablePresetCatalog) Lookup(context.Context, string) (bool, error) {
 	return false, ErrPresetCatalogUnavailable
 }
 
-// checkPreset applies the catalog gate to a save's resolved preset. A first or
-// changed SELECTED preset must verify (missing id -> 422, unreachable -> 503);
-// an unchanged SELECTED preset is saved regardless, with a warning when it is
-// removed or unverifiable.
+// checkPreset gates a save's preset: a first/changed SELECTED must verify
+// (missing -> 422, unreachable -> 503); an unchanged one saves with a warning
+// when removed or unverifiable.
 func (s *Service) checkPreset(ctx context.Context, doc normalizedDoc) ([]warning, error) {
 	if doc.presetSelection != "SELECTED" || doc.presetID == nil {
 		return nil, nil

@@ -41,7 +41,7 @@ func seedSaveFixture(t *testing.T, pool *pgxpool.Pool) saveFixture {
 	}
 
 	require.NoError(t, pool.QueryRow(ctx,
-		"INSERT INTO users (name, email) VALUES ($1, $2) RETURNING id",
+		"INSERT INTO users (name, email, roles) VALUES ($1, $2, ARRAY['EXPERIMENTER']::user_role[]) RETURNING id",
 		"save-actor-"+suffix, "save-"+suffix+"@example.com").Scan(&f.actorID), "seed actor")
 
 	// A legacy (presentation NULL) course; save turns it into native v2.

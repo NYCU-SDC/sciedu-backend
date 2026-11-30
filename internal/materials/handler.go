@@ -18,8 +18,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// maxSaveBodyBytes caps the save request body read into memory, a little above
-// the 5 MiB document limit to leave room for the envelope.
+// A little above the 5 MiB document limit, to leave room for the envelope.
 const maxSaveBodyBytes = 6 * 1024 * 1024
 
 type HandlerService interface {
@@ -56,7 +55,6 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil
 	handle("POST /api/courses/{id}/copies", managementAccess, h.CopyCourse)
 }
 
-// ReadEditor returns a complete EditorDocument snapshot for a native v2 course.
 func (h *Handler) ReadEditor(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
@@ -75,8 +73,6 @@ func (h *Handler) ReadEditor(w http.ResponseWriter, r *http.Request) {
 	handlerutil.WriteJSONResponse(w, http.StatusOK, doc)
 }
 
-// SaveEditor atomically replaces the whole course document under an optimistic
-// revision lock, with Idempotency-Key replay.
 func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
@@ -134,8 +130,6 @@ func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// CopyCourse copies a course into a new independent DRAFT, with Idempotency-Key
-// replay. Returns 201 with the new EditorDocument.
 func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
@@ -188,8 +182,7 @@ func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ProblemMapping exposes the materials problem mapping so other packages (e.g.
-// the course status handler) can render v2 business errors consistently.
+// ProblemMapping lets other packages (the course status handler) render v2 errors.
 func ProblemMapping(err error) problemutil.Problem {
 	return materialsProblemMapping(err)
 }

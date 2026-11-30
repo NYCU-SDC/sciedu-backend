@@ -11,10 +11,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// Service holds the business logic for the v2 course document: editor read/save
-// (atomic document replace with optimistic revision + idempotency), copy into an
-// independent draft, and the editability protection lock. Phase 0 is a stub; the
-// orchestration lands across Phases 2-6.
 type Service struct {
 	store   *Store
 	catalog PresetCatalog
@@ -28,9 +24,7 @@ func NewService(store *Store, logger *zap.Logger) *Service {
 	return &Service{store: store, catalog: unreachablePresetCatalog{}, logger: logger}
 }
 
-// ReadDocument builds the complete EditorDocument for a native v2 course from a
-// set of store reads. Legacy courses (no stored presentation) surface as
-// ErrUnsupportedVersion until projection is implemented.
+// ReadDocument builds the EditorDocument for a native v2 course (legacy → ErrUnsupportedVersion).
 func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error) {
 	header, err := s.store.CourseDocumentHeader(ctx, courseID)
 	if err != nil {
@@ -74,9 +68,8 @@ func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorD
 	return doc, nil
 }
 
-// applyPresetAvailability resolves a SELECTED preset's availability against the
-// catalog: AVAILABLE when present, REMOVED when absent, UNKNOWN when the catalog
-// cannot be reached. It never changes the persisted selection.
+// applyPresetAvailability resolves a SELECTED preset's availability from the
+// catalog (AVAILABLE/REMOVED/UNKNOWN); it never changes the selection.
 func (s *Service) applyPresetAvailability(ctx context.Context, doc *EditorDocument) {
 	if doc.Preset.Selection != "SELECTED" || doc.Preset.PresetID == nil {
 		return
@@ -92,9 +85,6 @@ func (s *Service) applyPresetAvailability(ctx context.Context, doc *EditorDocume
 	doc.Preset.Availability = &availability
 }
 
-// SaveInput carries everything SaveDocument needs to replay idempotently and
-// write atomically: the idempotency scope (actor + method + path + key), the
-// raw body (for the replay fingerprint) and the parsed request.
 type SaveInput struct {
 	CourseID       uuid.UUID
 	ActorID        uuid.UUID
@@ -105,17 +95,13 @@ type SaveInput struct {
 	Request        saveRequest
 }
 
-// SaveResult is the HTTP outcome: either a freshly committed save or a replayed
-// response from a previously completed same-key request.
+// SaveResult is an HTTP status + body (a fresh result or an idempotent replay).
 type SaveResult struct {
 	Status int
 	Body   []byte
 }
 
-// SaveDocument atomically replaces a course document. It claims the idempotency
-// key (replaying a completed response, or rejecting a reused/in-flight key),
-// enforces editability, validates the whole payload, writes the snapshot under
-// an optimistic revision lock, then records the response for future replays.
+// SaveDocument atomically replaces a course document with Idempotency-Key replay.
 func (s *Service) SaveDocument(ctx context.Context, in SaveInput) (SaveResult, error) {
 	fingerprint := fingerprintBody(in.RawBody)
 
@@ -141,7 +127,7 @@ func (s *Service) SaveDocument(ctx context.Context, in SaveInput) (SaveResult, e
 
 	result, err := s.runSave(ctx, in, record.ID)
 	if err != nil {
-		// Release the claim so the caller can retry with the same key.
+		// Release the claim so the key can be retried.
 		if relErr := s.store.ReleaseIdempotencyKey(ctx, record.ID); relErr != nil {
 			s.logger.Warn("failed to release idempotency claim after save error")
 		}
@@ -167,8 +153,7 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 		return SaveResult{}, ErrDocumentTooLarge
 	}
 
-	// Preset catalog gate runs before any write: a first/changed selection that
-	// is missing (422) or unverifiable (503) must not persist the document.
+	// Gate before any write: a missing (422) / unverifiable (503) preset must not persist.
 	presetWarnings, err := s.checkPreset(ctx, doc)
 	if err != nil {
 		return SaveResult{}, err
@@ -200,7 +185,6 @@ func fingerprintBody(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CopyInput carries the idempotency scope plus the copy request for CopyDocument.
 type CopyInput struct {
 	SourceID       uuid.UUID
 	ActorID        uuid.UUID
@@ -211,9 +195,7 @@ type CopyInput struct {
 	Request        copyRequest
 }
 
-// CopyDocument copies a source course into a new independent DRAFT, with
-// Idempotency-Key replay. On success it returns 201 with the new document; a
-// completed same-key request replays the original 201.
+// CopyDocument copies a course into a new DRAFT (201) with Idempotency-Key replay.
 func (s *Service) CopyDocument(ctx context.Context, in CopyInput) (SaveResult, error) {
 	fingerprint := fingerprintBody(in.RawBody)
 

@@ -26,10 +26,8 @@ type PageQuerier interface {
 	BumpCourseRevision(ctx context.Context, id uuid.UUID) error
 }
 
-// guardLegacyMutation protects the v2 document model: a Page/Block write against
-// a native-v2 course is rejected (edits must go through the editor), while a
-// legacy course's revision is bumped in the same transaction so v2 readers see
-// the change. It must run on the mutation's own transaction querier.
+// guardLegacyMutation rejects a Page/Block write on a native-v2 course (edit via
+// the editor) and bumps a legacy course's revision in the same transaction.
 func guardLegacyMutation(ctx context.Context, q PageQuerier, courseID uuid.UUID) error {
 	isV2, err := q.CourseHasPresentation(ctx, courseID)
 	if err != nil {

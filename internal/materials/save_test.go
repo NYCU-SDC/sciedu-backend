@@ -36,8 +36,7 @@ func mustDoc(t *testing.T, body string) documentInput {
 	return doc
 }
 
-// onePageDoc is a minimal valid single-page document: a reading-group with one
-// text child plus one question, column layout.
+// A minimal valid single-page document: reading-group + text child + one question.
 func onePageDoc() string {
 	return fmt.Sprintf(`{
 	  "schemaVersion": 2,
@@ -104,7 +103,7 @@ func TestValidateAndNormalizePresetTriState(t *testing.T) {
 	assert.Equal(t, "UNSELECTED", out.presetSelection)
 	assert.Nil(t, out.presetID)
 
-	// A value sets SELECTED (optimistically accepted, D6 stub).
+	// A value sets SELECTED.
 	set := base
 	val := json.RawMessage(`"preset-y"`)
 	set.PresetID = &val
@@ -186,8 +185,6 @@ func TestValidateAnswerReferencePrecedingPage(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// --- builders -------------------------------------------------------------
-
 func rowLayoutDoc(n int) string {
 	blocks := ""
 	nodes := fmt.Sprintf(`{"id":%q,"kind":"reading-group","children":[{"id":%q,"kind":"text","blockId":%q,"format":"markdown"}]}`, nodeRG, nodeTxt, textBlk)
@@ -266,8 +263,7 @@ func twoPageAnswerRefDoc() string {
 		nodeAnsR, pg1, qBlk)
 }
 
-// injectSelfAnswerRef adds an answer-reference node that targets a QUESTION
-// block on the same page, which must fail the preceding-page rule.
+// injectSelfAnswerRef targets a QUESTION block on the same page (must fail the preceding-page rule).
 func injectSelfAnswerRef(s string) string {
 	ref := fmt.Sprintf(`,{"id":%q,"kind":"answer-reference","display":"single","title":"r","references":[{"pageId":%q,"questionBlockId":%q}]}`, nodeAnsR, pg1, qBlk)
 	// Insert the answer-reference right after the reading-group, before questions.

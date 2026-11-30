@@ -27,9 +27,8 @@ import (
 // maxStatusBodyBytes caps the status request body; it is a tiny JSON object.
 const maxStatusBodyBytes = 64 * 1024
 
-// StatusPublisher handles v2 course status writes (publishing validation,
-// optimistic revision lock, Idempotency-Key replay). Implemented by
-// materials.Service. A nil publisher means only the legacy path is served.
+// StatusPublisher handles v2 status writes (implemented by materials.Service);
+// a nil publisher serves only the legacy path.
 type StatusPublisher interface {
 	IsNativeV2(ctx context.Context, courseID uuid.UUID) (bool, error)
 	SetStatus(ctx context.Context, in materials.SetStatusInput) (materials.SaveResult, error)
@@ -244,8 +243,7 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read the raw body once so the v2 path can fingerprint it for idempotency,
-	// then feed an identical copy to the shared parse/validate.
+	// Read the body once (v2 needs the raw bytes), then feed a copy to the shared parse.
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxStatusBodyBytes))
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", errInvalidCoursePayload), logger)
@@ -258,8 +256,6 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Native v2 courses go through the full publishing/idempotency flow; legacy
-	// courses keep their existing status behaviour.
 	if h.publisher != nil {
 		isV2, err := h.publisher.IsNativeV2(ctx, id)
 		if err != nil {
@@ -280,9 +276,8 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 	handlerutil.WriteJSONResponse(w, http.StatusOK, courseResponse(record))
 }
 
-// updateStatusV2 applies a native-v2 status transition: it requires an
-// authenticated actor, an Idempotency-Key and expectedRevision, then delegates
-// validation + the revision-locked write to the materials publisher.
+// updateStatusV2 requires actor + Idempotency-Key + expectedRevision, then
+// delegates the validated, revision-locked write to the materials publisher.
 func (h *Handler) updateStatusV2(ctx context.Context, w http.ResponseWriter, r *http.Request, id uuid.UUID, request updateCourseStatusRequest, raw []byte, logger *zap.Logger) {
 	actorID, ok := auth.UserIDFromContext(ctx)
 	if !ok {

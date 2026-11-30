@@ -8,8 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// publishParts builds a minimal assembleable native-v2 snapshot: one page with a
-// single TEXT block, overridable course/page presentation.
+// A minimal assembleable native-v2 snapshot: one page with a single TEXT block.
 func publishParts(coursePres, pagePres string, presetSelection string) documentParts {
 	pageID := uuid.New()
 	textBlk := uuid.New()

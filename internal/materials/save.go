@@ -7,8 +7,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Document limits enforced on save (spec §5-D). Oversize payloads return 413
-// DOCUMENT_TOO_LARGE; everything else that is merely malformed returns 422.
+// Save document limits; oversize returns 413, malformed input returns 422.
 const (
 	maxDocumentBytes   = 5 * 1024 * 1024
 	maxPages           = 500
@@ -18,8 +17,6 @@ const (
 	maxQuestionsPerRow = 3
 )
 
-// saveRequest is the PUT /editor body: an expected revision plus the full
-// replacement document.
 type saveRequest struct {
 	ExpectedRevision int64         `json:"expectedRevision"`
 	Document         documentInput `json:"document"`
@@ -31,9 +28,7 @@ type documentInput struct {
 	Title         string          `json:"title"`
 	Description   *string         `json:"description"`
 	Presentation  json.RawMessage `json:"presentation"`
-	// PresetID is tri-state: absent preserves the current selection, explicit
-	// null clears it to UNSELECTED, a value sets SELECTED. A pointer to
-	// RawMessage distinguishes "absent" (nil) from "null" (non-nil "null").
+	// Tri-state via *RawMessage: absent=preserve, null=clear, value=set.
 	PresetID *json.RawMessage `json:"presetId"`
 	Pages    []pageInput      `json:"pages"`
 }
@@ -52,10 +47,7 @@ type blockInput struct {
 	Required   bool      `json:"required"`
 }
 
-// pageNodeLite is a structural view of a presentation node: just enough to
-// validate template order/cardinality and block↔node correspondence without
-// modelling the full discriminated union. The node tree itself is stored as
-// opaque JSONB passthrough.
+// Structural view for template validation; the node tree is stored as opaque JSONB.
 type pageNodeLite struct {
 	ID           uuid.UUID       `json:"id"`
 	Kind         string          `json:"kind"`
@@ -81,15 +73,14 @@ type pageLayoutLite struct {
 	Questions string `json:"questions"`
 }
 
-// normalizedDoc is the validated, store-ready form of a save request.
 type normalizedDoc struct {
 	code            string
 	title           string
 	description     *string
 	presentation    []byte
 	presetSelection string
-	presetID        *string // nil means NULL in storage
-	presetChanged   bool    // true when a SELECTED preset differs from the course's current one
+	presetID        *string
+	presetChanged   bool // a SELECTED preset differing from the course's current one
 	pages           []normalizedPage
 	textResourceIDs []uuid.UUID
 	mediaResource   []uuid.UUID
@@ -113,11 +104,8 @@ type normalizedBlock struct {
 	displayOrder int32
 }
 
-// validateAndNormalize applies every payload-only save rule (§5-C/§5-D): limits,
-// UUID uniqueness within the snapshot, node template order/cardinality, the
-// resource-block↔node correspondence, and preceding-page answer references. It
-// computes the preset columns from the current header (tri-state presetId).
-// Resource existence (FK) is checked later against the DB.
+// validateAndNormalize applies all payload-only save rules; resource existence
+// (FK) is checked later against the DB.
 func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, error) {
 	var out normalizedDoc
 
@@ -145,9 +133,7 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 		return out, err
 	}
 
-	// Snapshot-wide uniqueness: page ids, block ids and node ids must all be
-	// distinct from one another (no cross-page reuse, blockId != nodeId).
-	// Cross-save deleted-id reuse is a separate tombstone concern, deferred.
+	// Snapshot-wide uniqueness: page/block/node ids all distinct (blockId != nodeId).
 	seenID := map[uuid.UUID]struct{}{}
 	claim := func(id uuid.UUID, what string) error {
 		if id == uuid.Nil {
@@ -160,8 +146,7 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 		return nil
 	}
 
-	// First pass: register page and block ids and build a page-index lookup so
-	// answer references can be checked against preceding pages.
+	// Index pages and question blocks so answer-refs can check preceding pages.
 	pageIndex := map[uuid.UUID]int{}
 	questionBlocksByPage := map[uuid.UUID]map[uuid.UUID]struct{}{}
 	for i, pg := range doc.Pages {
@@ -215,7 +200,6 @@ func normalizePage(
 		return np, fmt.Errorf("%w: too many blocks on page %s", ErrDocumentTooLarge, pg.ID)
 	}
 
-	// Blocks: register ids, classify, collect resource ids for the FK check.
 	blocks := make([]normalizedBlock, 0, len(pg.Blocks))
 	questionBlockOrder := make([]uuid.UUID, 0)
 	resourceBlockIDs := map[uuid.UUID]string{} // block id -> type (TEXT/MEDIA/QUESTION)
@@ -250,7 +234,6 @@ func normalizePage(
 		})
 	}
 
-	// Presentation: structural validation of the node tree.
 	if len(pg.Presentation) == 0 {
 		return np, fmt.Errorf("%w: page %s presentation required", ErrInvalidPresentation, pg.ID)
 	}
@@ -277,12 +260,9 @@ func normalizePage(
 	return np, nil
 }
 
-// validateNodeTemplate enforces the §5-A node rules: top-level order is exactly
-// one reading-group, then at most one answer-reference, then question nodes;
-// a row layout allows at most three questions; reading-group children carry at
-// least one text node and no nested groups; every resource block maps 1:1 to a
-// node and question-block order matches depth-first question-node order; answer
-// references target a preceding page's QUESTION block.
+// validateNodeTemplate enforces node order/cardinality, reading-group contents,
+// the row three-question cap, block↔node 1:1, question order, and preceding-page
+// answer references.
 func validateNodeTemplate(
 	pg pageInput,
 	pres pagePresLite,
@@ -309,8 +289,6 @@ func validateNodeTemplate(
 	resourceNodeSeen := map[uuid.UUID]struct{}{}
 	questionNodeOrder := make([]uuid.UUID, 0, len(questionBlockOrder))
 
-	// registerBlockNode binds a node's blockId to a resource block of the
-	// expected type, exactly once.
 	registerBlockNode := func(nodeID *uuid.UUID, want string) error {
 		if nodeID == nil {
 			return fmt.Errorf("%w: %s node missing blockId on page %s", ErrInvalidTemplate, want, pg.ID)
@@ -377,13 +355,11 @@ func validateNodeTemplate(
 		return fmt.Errorf("%w: row layout allows at most %d questions on page %s", ErrInvalidTemplate, maxQuestionsPerRow, pg.ID)
 	}
 
-	// Every resource block must be matched by exactly one node.
 	for id := range resourceBlockIDs {
 		if _, ok := resourceNodeSeen[id]; !ok {
 			return fmt.Errorf("%w: resource block %s has no matching node on page %s", ErrInvalidTemplate, id, pg.ID)
 		}
 	}
-	// Question-block order must equal depth-first question-node order.
 	if len(questionNodeOrder) != len(questionBlockOrder) {
 		return fmt.Errorf("%w: question node/block count mismatch on page %s", ErrInvalidTemplate, pg.ID)
 	}
@@ -393,8 +369,7 @@ func validateNodeTemplate(
 		}
 	}
 
-	// Register node ids for snapshot-wide uniqueness (after structural checks so
-	// template errors win over id errors).
+	// After structural checks so template errors win over id errors.
 	return claimNodeIDs(pres.Nodes, claim)
 }
 
@@ -415,8 +390,7 @@ func validateReadingGroup(n pageNodeLite, pageID uuid.UUID, registerBlockNode fu
 				return err
 			}
 		case "simulation":
-			// Simulation children carry no block; the simulation id whitelist is
-			// enforced at publish time.
+			// No block; simulation id whitelist is enforced at publish time.
 		default:
 			return fmt.Errorf("%w: reading-group child kind %q not allowed on page %s", ErrInvalidTemplate, c.Kind, pageID)
 		}
@@ -462,8 +436,7 @@ func countNodes(nodes []pageNodeLite) int {
 	return total
 }
 
-// claimNodeIDs registers every node id (including children) for snapshot-wide
-// uniqueness. blockId is a reference to a block, not an id, so it is not claimed.
+// claimNodeIDs registers every node id (incl. children); blockId is a reference, not an id.
 func claimNodeIDs(nodes []pageNodeLite, claim func(uuid.UUID, string) error) error {
 	for _, n := range nodes {
 		if err := claim(n.ID, "node"); err != nil {
@@ -478,7 +451,7 @@ func claimNodeIDs(nodes []pageNodeLite, claim func(uuid.UUID, string) error) err
 
 func resolvePreset(raw *json.RawMessage, header Course) (selection string, presetID *string, changed bool, err error) {
 	if raw == nil {
-		// Omitted: preserve the current selection (never a change).
+		// Omitted: preserve the current selection.
 		sel := header.PresetSelection
 		if sel == "" {
 			sel = "UNSELECTED"
@@ -491,15 +464,13 @@ func resolvePreset(raw *json.RawMessage, header Course) (selection string, prese
 	}
 	trimmed := string(*raw)
 	if trimmed == "null" {
-		// Explicit clear: no catalog check needed.
 		return "UNSELECTED", nil, false, nil
 	}
 	var id string
 	if e := json.Unmarshal(*raw, &id); e != nil || id == "" {
 		return "", nil, false, fmt.Errorf("%w: presetId must be a non-empty string or null", ErrInvalidInput)
 	}
-	// A first or changed selection must be verified against the catalog by the
-	// service; an unchanged id does not re-trigger verification.
+	// Only a first/changed selection is verified against the catalog downstream.
 	unchanged := header.PresetSelection == "SELECTED" && header.PresetID.Valid && header.PresetID.String == id
 	return "SELECTED", &id, !unchanged, nil
 }

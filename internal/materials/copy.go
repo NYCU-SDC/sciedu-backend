@@ -7,8 +7,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// copyRequest is the POST /copies body: copy a source course (at a known
-// revision) into a new independent DRAFT with a fresh code and title.
 type copyRequest struct {
 	ExpectedSourceRevision int64  `json:"expectedSourceRevision"`
 	Code                   string `json:"code"`
@@ -25,16 +23,14 @@ func (r copyRequest) validate() error {
 	return nil
 }
 
-// idMaps holds the old→new UUID translations built while copying a course.
 type idMaps struct {
 	page  map[uuid.UUID]uuid.UUID
 	block map[uuid.UUID]uuid.UUID
 }
 
-// remapPagePresentation rewrites a page's presentation JSONB for the copy:
-// every node gets a fresh id, blockId references follow the block map, and
-// answer-reference targets follow the page and block maps. contextTextIds point
-// at immutable shared content and are left untouched.
+// remapPagePresentation rewrites a copied page's presentation: fresh node ids,
+// blockId/answer-reference targets follow the maps; contextTextIds (shared
+// content) are left untouched.
 func remapPagePresentation(raw []byte, maps idMaps) ([]byte, error) {
 	if len(raw) == 0 {
 		return raw, nil
@@ -60,7 +56,6 @@ func remapNodes(nodes []any, maps idMaps) ([]any, error) {
 		if !ok {
 			continue
 		}
-		// Fresh node id.
 		if _, has := node["id"]; has {
 			node["id"] = uuid.NewString()
 		}

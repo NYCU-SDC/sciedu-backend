@@ -10,18 +10,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// maxHydratedTextBytes caps the total TEXT resource payload returned by the
-// editor read. Larger documents return 413 rather than truncating.
+// Hydrated TEXT over this limit returns 413 rather than truncating.
 const maxHydratedTextBytes = 20 * 1024 * 1024
 
-// mediaURLPrefix is the controlled read path for a media resource. Full media
-// metadata (mimeType/sizeBytes/width/height/sha256) is not persisted yet; it is
-// stubbed here and belongs to a later uploads task.
 const mediaURLPrefix = "/api/content/media/"
 
-// EditorDocument is the complete v2 course snapshot returned by GET editor.
-// presentation and each page's presentation are passed through from stored
-// JSONB; correct answers, submissions, chat and file bytes are excluded.
 type EditorDocument struct {
 	SchemaVersion     int             `json:"schemaVersion"`
 	ID                uuid.UUID       `json:"id"`
@@ -41,8 +34,6 @@ type EditorDocument struct {
 	UpdatedAt         time.Time       `json:"updatedAt"`
 }
 
-// warning is a non-fatal note attached to an editor document (e.g. a copy that
-// deliberately dropped correct answers). Warnings never mean the op failed.
 type warning struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -100,16 +91,13 @@ type questionOption struct {
 	Label   string    `json:"label"`
 }
 
-// mediaResource is a stub: only id/type/url are real. The remaining spec fields
-// (mimeType/sizeBytes/width/height/sha256) are not persisted yet.
+// Stub: metadata (mime/size/width/height/sha256) not persisted yet; TE-02 owns it.
 type mediaResource struct {
 	ID   uuid.UUID `json:"id"`
 	Type string    `json:"type"`
 	URL  string    `json:"url"`
 }
 
-// documentParts is the raw material the store fetches; assembleDocument turns it
-// into an EditorDocument. Keeping assembly pure makes it unit-testable.
 type documentParts struct {
 	header   Course
 	pages    []ListPagesForDocumentRow
@@ -119,16 +107,11 @@ type documentParts struct {
 	options  []ListOptionsByQuestionIDsRow
 }
 
-// pagePresentationContext is the only field assembly reads out of a page's
-// opaque presentation JSON: context TEXT ids must also be hydrated into
-// resources.texts even though no block references them.
+// contextTextIds must be hydrated even though no block references them.
 type pagePresentationContext struct {
 	ContextTextIDs []uuid.UUID `json:"contextTextIds"`
 }
 
-// collectReferenceIDs gathers the content and question ids the store must
-// hydrate: content/question blocks plus the context TEXT ids held in each page's
-// presentation. Returned ids are deduplicated.
 func collectReferenceIDs(pages []ListPagesForDocumentRow, blocks []PageBlock) (contentIDs, questionIDs []uuid.UUID) {
 	contentSet := map[uuid.UUID]struct{}{}
 	questionSet := map[uuid.UUID]struct{}{}
@@ -163,8 +146,7 @@ func collectReferenceIDs(pages []ListPagesForDocumentRow, blocks []PageBlock) (c
 
 func assembleDocument(p documentParts) (EditorDocument, error) {
 	if len(p.header.Presentation) == 0 {
-		// No v2 presentation: a legacy course. Projection is deferred, so the
-		// editor cannot render it yet.
+		// Legacy course (no v2 presentation); projection is not implemented yet.
 		return EditorDocument{}, ErrUnsupportedVersion
 	}
 
@@ -223,7 +205,6 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 
 	pages := make([]editorPage, 0, len(p.pages))
 	for _, pg := range p.pages {
-		// Context TEXT ids are hydrated as resources even without a block.
 		if len(pg.Presentation) > 0 {
 			var ctx pagePresentationContext
 			if err := json.Unmarshal(pg.Presentation, &ctx); err == nil {
@@ -271,20 +252,10 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 	return doc, nil
 }
 
-// projectEditability derives the editor's editable flag and editBlockedReason
-// from the authoritative course usage evidence owned by TE-03
-// (courses.usage_state: NEVER_USED / USED / UNCONFIRMED), per the data-contract
-// mapping:
-//
-//	NEVER_USED  -> editable=true,  reason=nil
-//	USED        -> editable=false, reason="FORMALLY_USED"
-//	UNCONFIRMED -> editable=false, reason="LEGACY_USAGE_UNCONFIRMED"
-//
-// That column is not in this schema yet (TE-03 owns its migration), so until it
-// lands this projects NEVER_USED and the protection lock stays inert. The write
-// side (who sets usage_state) is the experiment lifecycle, not this ticket.
+// projectEditability maps TE-03's courses.usage_state (NEVER_USED/USED/
+// UNCONFIRMED) to editable + editBlockedReason.
 func projectEditability(_ Course) (editable bool, blockedReason *string) {
-	// TODO(TE-03): read courses.usage_state and map it here.
+	// TODO(TE-03): read courses.usage_state; not in schema yet, so treat as editable.
 	return true, nil
 }
 
@@ -345,8 +316,7 @@ func buildPresetState(selection string, presetID pgtype.Text) presetState {
 		id := presetID.String
 		ps.PresetID = &id
 	}
-	// Availability is computed by the service against the catalog (it never
-	// rewrites the persisted selection); assembly leaves it unset.
+	// Availability is computed by the service against the catalog, not here.
 	return ps
 }
 

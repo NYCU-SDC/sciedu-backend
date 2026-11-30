@@ -7,8 +7,7 @@ FROM courses
 WHERE id = $1;
 
 -- name: BumpCourseRevision :one
--- Optimistic lock: advances revision by one only when the caller's expected
--- revision still matches. No row returned means a concurrent write won.
+-- Optimistic lock: bumps revision only when expectedRevision matches; no row = conflict.
 UPDATE courses
 SET revision = revision + 1,
     updated_at = now()
@@ -16,8 +15,7 @@ WHERE id = $1 AND revision = $2
 RETURNING id, revision;
 
 -- name: InsertIdempotencyRecord :one
--- Claims a key for an in-flight request. Unique-violation on the scope means the
--- key is already in use (replay or conflict); the caller then reads the record.
+-- Claims a key; a unique violation means it is already in use (caller reads the record).
 INSERT INTO idempotency_records (actor_id, method, path, idempotency_key, request_fingerprint)
 VALUES ($1, $2, $3, $4, $5)
 RETURNING id, actor_id, method, path, idempotency_key, request_fingerprint,
@@ -69,8 +67,7 @@ WHERE question_id = ANY($1::uuid[])
 ORDER BY question_id, label;
 
 -- name: SaveCourseDocument :one
--- Optimistic-locked metadata/presentation/preset write + revision bump in one
--- statement. No row returned means the caller's expected revision was stale.
+-- Optimistic-locked metadata/presentation/preset write + revision bump; no row = stale.
 UPDATE courses
 SET code = $3,
     title = $4,
@@ -84,8 +81,7 @@ WHERE id = $1 AND revision = $2
 RETURNING revision;
 
 -- name: UpsertDocumentPage :exec
--- Insert or update a page by its client-supplied id. display_order is the array
--- index; the deferrable unique constraint tolerates mid-transaction reorders.
+-- Upsert a page by its client-supplied id (deferrable unique tolerates reorders).
 INSERT INTO pages (id, course_id, title, display_order, presentation, updated_at)
 VALUES ($1, $2, $3, $4, $5, now())
 ON CONFLICT (id) DO UPDATE
@@ -166,8 +162,7 @@ SELECT $1, unnest($2::uuid[])
 ON CONFLICT DO NOTHING;
 
 -- name: SetCourseStatus :one
--- Optimistic-locked status transition + revision bump. No row means a stale
--- expected revision.
+-- Optimistic-locked status transition + revision bump; no row = stale revision.
 UPDATE courses
 SET status = $3,
     revision = revision + 1,

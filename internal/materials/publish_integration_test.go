@@ -12,8 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// seedPublishable saves a native v2 course (general profile, no chat) so it
-// passes the publication gate, leaving it at revision 2.
+// seedPublishable saves a publishable native v2 course (leaving it at revision 2).
 func seedPublishable(t *testing.T, pool *pgxpool.Pool) (saveFixture, *Service) {
 	t.Helper()
 	f := seedSaveFixture(t, pool)

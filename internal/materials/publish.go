@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// supported course profiles and simulation ids for publication (spec whitelists).
+// Publication whitelists.
 var (
 	supportedProfiles = map[string]struct{}{
 		"general": {}, "sciarg": {}, "ccm": {},
@@ -20,7 +20,6 @@ var (
 	}
 )
 
-// SetStatusInput carries the idempotency scope and the parsed v2 status request.
 type SetStatusInput struct {
 	CourseID         uuid.UUID
 	ActorID          uuid.UUID
@@ -32,8 +31,7 @@ type SetStatusInput struct {
 	RawBody          []byte
 }
 
-// courseWriteResult is the status endpoint's CourseWriteResult body: the course
-// header plus the advanced revision and any non-fatal warnings.
+// CourseWriteResult body for the status endpoint.
 type courseWriteResult struct {
 	ID          uuid.UUID `json:"id"`
 	Code        string    `json:"code"`
@@ -46,15 +44,13 @@ type courseWriteResult struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
-// IsNativeV2 reports whether the course has a persisted v2 presentation, so the
-// status handler can route v2 vs legacy. ErrNotFound if the course is missing.
+// IsNativeV2 lets the status handler route v2 vs legacy (ErrNotFound if missing).
 func (s *Service) IsNativeV2(ctx context.Context, courseID uuid.UUID) (bool, error) {
 	return s.store.NativeV2Presentation(ctx, courseID)
 }
 
-// SetStatus validates and applies a v2 course status transition with
-// Idempotency-Key replay. Publishing runs full document completeness checks in
-// the same transaction as the status write; revision advances once.
+// SetStatus applies a v2 status transition with Idempotency-Key replay;
+// publishing runs the completeness gate in the same transaction.
 func (s *Service) SetStatus(ctx context.Context, in SetStatusInput) (SaveResult, error) {
 	fingerprint := fingerprintBody(in.RawBody)
 
@@ -96,9 +92,7 @@ func (s *Service) runSetStatus(ctx context.Context, in SetStatusInput, recordID 
 
 	validate := func(parts documentParts) ([]warning, error) {
 		if target != CourseStatusPUBLISHED {
-			// Non-publish transitions keep their status rules without a full
-			// completeness check; the permanent lock is never lifted here.
-			return nil, nil
+			return nil, nil // only publishing runs the completeness gate
 		}
 		return validatePublish(parts)
 	}
@@ -140,14 +134,11 @@ func validTargetStatus(s CourseStatus) bool {
 	return false
 }
 
-// validatePublish enforces the publication gate on a same-transaction snapshot:
-// a complete, assembleable document with at least one page, visible content on
-// every page, a supported profile, whitelisted simulations, and a SELECTED
-// preset whenever any page enables chat. It returns warnings (never fatal) for
-// preset conditions that still allow publication.
+// validatePublish is the publication gate: assembleable document, >=1 page,
+// visible content per page, supported profile, whitelisted simulations, and a
+// SELECTED preset whenever any page enables chat.
 func validatePublish(parts documentParts) ([]warning, error) {
-	// assembleDocument re-validates references and resource hydration (complete
-	// nodes/questions/references, accessible resources) and native-v2-ness.
+	// Re-validates references, resource hydration and native-v2-ness.
 	if _, err := assembleDocument(parts); err != nil {
 		return nil, err
 	}

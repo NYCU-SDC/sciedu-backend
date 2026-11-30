@@ -115,8 +115,7 @@ func (s *BlockService) listByPage(ctx context.Context, pageID uuid.UUID) ([]Bloc
 	return s.toBlocks(ctx, rows)
 }
 
-// guardBlockMutation resolves a block's page to its course and applies the v2
-// edit protection + legacy revision bump on the mutation's transaction querier.
+// guardBlockMutation resolves a block's page to its course, then applies guardLegacyMutation.
 func guardBlockMutation(ctx context.Context, pq PageQuerier, pageID uuid.UUID, logger *zap.Logger) error {
 	page, err := pq.GetPageByID(ctx, pageID)
 	if err != nil {

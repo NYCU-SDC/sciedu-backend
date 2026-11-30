@@ -20,10 +20,7 @@ ALTER TABLE courses
 ALTER TABLE pages
     ADD COLUMN IF NOT EXISTS presentation JSONB;
 
--- Idempotency replay: scope = actor + HTTP method + resource path + key.
--- A matching request replays response_body; a different request under the same
--- key conflicts. status drives REQUEST_IN_PROGRESS vs replay. Prune by age
--- (retain >= 24h) out of band.
+-- Idempotency replay; scope = actor + method + path + key. Prune by age (>= 24h) out of band.
 CREATE TABLE IF NOT EXISTS idempotency_records (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     actor_id            UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -47,8 +44,7 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
 CREATE INDEX IF NOT EXISTS idempotency_records_created_at_idx
     ON idempotency_records (created_at);
 
--- Retired page/block ids: once a document save removes an id, it must not be
--- reused by a later save of the same course ("reuse after deletion").
+-- Retired page/block ids: a removed id must not be reused by a later save.
 CREATE TABLE IF NOT EXISTS course_retired_ids (
     course_id  UUID NOT NULL REFERENCES courses (id) ON DELETE CASCADE,
     retired_id UUID NOT NULL,
