@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS pages (
     course_id      UUID NOT NULL REFERENCES courses(id) ON DELETE RESTRICT,
     title          VARCHAR(200) NOT NULL,
     display_order  INT NOT NULL CHECK (display_order >= 0),
+    presentation   JSONB,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT pages_course_display_order_unique

@@ -37,7 +37,7 @@ func newCourseAPI(t *testing.T, pool *pgxpool.Pool, actorID uuid.UUID, roles ...
 	roleQuerier := courseIntegrationRoleQuerier{roles: roles}
 	store := NewStore(pool)
 	service := NewService(store, roleQuerier, store, zap.NewNop())
-	handler := NewHandler(service, zap.NewNop())
+	handler := NewHandler(service, nil, zap.NewNop())
 	set := middlewareutil.NewSet(func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			next(w, r.WithContext(auth.ContextWithUserID(r.Context(), actorID)))

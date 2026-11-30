@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -43,12 +44,18 @@ type UpdateParams struct {
 	Description *string
 }
 
+type transactionDB interface {
+	DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 type Store struct {
 	queries *Queries
+	db      transactionDB
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{queries: New(pool)}
+	return &Store{queries: New(pool), db: pool}
 }
 
 func (s *Store) Create(ctx context.Context, params CreateParams) (Record, error) {
@@ -60,7 +67,7 @@ func (s *Store) Create(ctx context.Context, params CreateParams) (Record, error)
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
 func (s *Store) List(ctx context.Context, params ListParams) ([]Record, error) {
@@ -76,7 +83,7 @@ func (s *Store) List(ctx context.Context, params ListParams) ([]Record, error) {
 
 	records := make([]Record, 0, len(rows))
 	for _, row := range rows {
-		records = append(records, toRecord(row))
+		records = append(records, toRecord(GetCourseByIDRow(row)))
 	}
 	return records, nil
 }
@@ -93,7 +100,7 @@ func (s *Store) ByID(ctx context.Context, id uuid.UUID) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
 func (s *Store) CourseForStudent(ctx context.Context, studentID, courseID uuid.UUID) (StudentCourseDecision, error) {
@@ -118,8 +125,25 @@ func (s *Store) CourseForStudent(ctx context.Context, studentID, courseID uuid.U
 	}, nil
 }
 
+// Update rejects metadata edits on a v2 course (ErrEditorDocumentRequired) and
+// bumps a legacy course's revision in the same transaction.
 func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error) {
-	row, err := s.queries.UpdateCourse(ctx, UpdateCourseParams{
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Record{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+
+	isV2, err := q.CourseHasPresentation(ctx, params.ID)
+	if err != nil {
+		return Record{}, err
+	}
+	if isV2 {
+		return Record{}, ErrEditorDocumentRequired
+	}
+
+	row, err := q.UpdateCourse(ctx, UpdateCourseParams{
 		Code:        params.Code,
 		Title:       params.Title,
 		Description: pgTextFromPtr(params.Description),
@@ -128,7 +152,13 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	if err := q.BumpCourseRevision(ctx, params.ID); err != nil {
+		return Record{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Record{}, err
+	}
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
 func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
@@ -136,10 +166,13 @@ func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseSta
 	if err != nil {
 		return Record{}, err
 	}
-	return toRecord(row), nil
+	return toRecord(GetCourseByIDRow(row)), nil
 }
 
-func toRecord(row Course) Record {
+// toRecord maps a 7-column course projection to the domain record. All course
+// read/write queries return structurally identical rows, so callers convert to
+// GetCourseByIDRow; the extra v2 columns on the courses table are read elsewhere.
+func toRecord(row GetCourseByIDRow) Record {
 	return Record{
 		ID:          row.ID,
 		Code:        row.Code,

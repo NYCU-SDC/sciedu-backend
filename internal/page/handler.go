@@ -105,6 +105,13 @@ func NewHandler(pageService PageHandlerService, blockService BlockHandlerService
 			switch {
 			case errors.Is(err, errInvalidPagePayload), errors.Is(err, errInvalidBlockPayload):
 				return problemutil.NewValidateProblem(err.Error())
+			case errors.Is(err, errEditorDocumentRequired):
+				return problemutil.Problem{
+					Title:  "Editor Document Required",
+					Status: http.StatusConflict,
+					Type:   "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED",
+					Detail: "this course uses the v2 document model; edit it through the editor",
+				}
 			case errors.Is(err, io.EOF), errors.As(err, &syntaxErr), errors.As(err, &typeErr):
 				return problemutil.NewValidateProblem("invalid JSON request body")
 			case errors.Is(err, databaseutil.ErrUniqueViolation):

@@ -32,6 +32,8 @@ type fakeQuerier struct {
 	deleteBlockFn        func(ctx context.Context, arg DeleteBlockParams) (int64, error)
 	lockPageFn           func(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	setBlockOrdersFn     func(ctx context.Context, arg SetBlockOrdersParams) ([]PageBlock, error)
+	courseHasPresFn      func(ctx context.Context, id uuid.UUID) (bool, error)
+	bumpCourseRevCalls   int
 
 	// calls records write operations in order, so tests can assert that constraint
 	// deferral ran before write-back and neither ran after validation rejected input.
@@ -168,6 +170,18 @@ func (f *fakeQuerier) SetBlockOrders(ctx context.Context, arg SetBlockOrdersPara
 		return f.setBlockOrdersFn(ctx, arg)
 	}
 	return nil, nil
+}
+
+func (f *fakeQuerier) CourseHasPresentation(ctx context.Context, id uuid.UUID) (bool, error) {
+	if f.courseHasPresFn != nil {
+		return f.courseHasPresFn(ctx, id)
+	}
+	return false, nil
+}
+
+func (f *fakeQuerier) BumpCourseRevision(ctx context.Context, id uuid.UUID) error {
+	f.bumpCourseRevCalls++
+	return nil
 }
 
 func (f *fakeQuerier) WithinTx(ctx context.Context, fn func(PageQuerier, BlockQuerier) error) error {
