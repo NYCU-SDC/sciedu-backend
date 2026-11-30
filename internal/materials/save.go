@@ -89,6 +89,7 @@ type normalizedDoc struct {
 	presentation    []byte
 	presetSelection string
 	presetID        *string // nil means NULL in storage
+	presetChanged   bool    // true when a SELECTED preset differs from the course's current one
 	pages           []normalizedPage
 	textResourceIDs []uuid.UUID
 	mediaResource   []uuid.UUID
@@ -139,7 +140,7 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 		return out, fmt.Errorf("%w: too many pages", ErrDocumentTooLarge)
 	}
 
-	selection, presetID, err := resolvePreset(doc.PresetID, header)
+	selection, presetID, presetChanged, err := resolvePreset(doc.PresetID, header)
 	if err != nil {
 		return out, err
 	}
@@ -192,6 +193,7 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 	out.presentation = doc.Presentation
 	out.presetSelection = selection
 	out.presetID = presetID
+	out.presetChanged = presetChanged
 	out.pages = pages
 	return out, nil
 }
@@ -474,30 +476,30 @@ func claimNodeIDs(nodes []pageNodeLite, claim func(uuid.UUID, string) error) err
 	return nil
 }
 
-func resolvePreset(raw *json.RawMessage, header Course) (selection string, presetID *string, err error) {
+func resolvePreset(raw *json.RawMessage, header Course) (selection string, presetID *string, changed bool, err error) {
 	if raw == nil {
-		// Omitted: preserve the current selection.
+		// Omitted: preserve the current selection (never a change).
 		sel := header.PresetSelection
 		if sel == "" {
 			sel = "UNSELECTED"
 		}
 		if header.PresetID.Valid {
 			id := header.PresetID.String
-			return sel, &id, nil
+			return sel, &id, false, nil
 		}
-		return sel, nil, nil
+		return sel, nil, false, nil
 	}
 	trimmed := string(*raw)
 	if trimmed == "null" {
-		// Explicit clear.
-		return "UNSELECTED", nil, nil
+		// Explicit clear: no catalog check needed.
+		return "UNSELECTED", nil, false, nil
 	}
 	var id string
 	if e := json.Unmarshal(*raw, &id); e != nil || id == "" {
-		return "", nil, fmt.Errorf("%w: presetId must be a non-empty string or null", ErrInvalidInput)
+		return "", nil, false, fmt.Errorf("%w: presetId must be a non-empty string or null", ErrInvalidInput)
 	}
-	// D6 stub: the SciLLM catalog is not wired yet, so a first or changed
-	// selection is accepted optimistically rather than verified (which would
-	// otherwise 503). Real catalog verification lands with preset support.
-	return "SELECTED", &id, nil
+	// A first or changed selection must be verified against the catalog by the
+	// service; an unchanged id does not re-trigger verification.
+	unchanged := header.PresetSelection == "SELECTED" && header.PresetID.Valid && header.PresetID.String == id
+	return "SELECTED", &id, !unchanged, nil
 }

@@ -16,15 +16,16 @@ import (
 // independent draft, and the editability protection lock. Phase 0 is a stub; the
 // orchestration lands across Phases 2-6.
 type Service struct {
-	store  *Store
-	logger *zap.Logger
+	store   *Store
+	catalog PresetCatalog
+	logger  *zap.Logger
 }
 
 func NewService(store *Store, logger *zap.Logger) *Service {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &Service{store: store, logger: logger}
+	return &Service{store: store, catalog: unreachablePresetCatalog{}, logger: logger}
 }
 
 // ReadDocument builds the complete EditorDocument for a native v2 course from a
@@ -143,6 +144,13 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 		return SaveResult{}, ErrDocumentTooLarge
 	}
 
+	// Preset catalog gate runs before any write: a first/changed selection that
+	// is missing (422) or unverifiable (503) must not persist the document.
+	presetWarnings, err := s.checkPreset(ctx, doc)
+	if err != nil {
+		return SaveResult{}, err
+	}
+
 	parts, err := s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, doc)
 	if err != nil {
 		return SaveResult{}, err
@@ -152,6 +160,7 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	if err != nil {
 		return SaveResult{}, err
 	}
+	editorDoc.Warnings = append(editorDoc.Warnings, presetWarnings...)
 	body, err := json.Marshal(editorDoc)
 	if err != nil {
 		return SaveResult{}, err
