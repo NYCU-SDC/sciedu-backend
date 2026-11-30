@@ -31,6 +31,7 @@ const (
 )
 
 type HandlerService interface {
+	ReplaceCourse(context.Context, Replacement) (CourseAssignment, error)
 	List(ctx context.Context, input ListInput) (ExperimentPage, error)
 	Current(ctx context.Context, studentID uuid.UUID) (CurrentExperiment, error)
 	Create(ctx context.Context, createdBy uuid.UUID, params EditableParams) (Record, error)
@@ -134,6 +135,7 @@ type paginatedExperimentParticipantsResponse struct {
 }
 
 type assignedCourseResponse struct {
+	Preset      *PresetState `json:"preset,omitempty"`
 	ID          uuid.UUID    `json:"id"`
 	Code        string       `json:"code"`
 	Title       string       `json:"title"`
@@ -172,7 +174,10 @@ func NewHandler(service HandlerService, logger *zap.Logger) *Handler {
 		problemWriter: problemutil.NewWithMapping(func(err error) problemutil.Problem {
 			var syntaxError *json.SyntaxError
 			var typeError *json.UnmarshalTypeError
+			var conflict assignmentConflict
 			switch {
+			case errors.As(err, &conflict):
+				return problemutil.Problem{Title: "Conflict", Status: 409, Type: "urn:sciedu:problem:" + conflict.kind, Detail: conflict.Error()}
 			case errors.Is(err, errInvalidExperimentPayload):
 				return problemutil.NewValidateProblem(err.Error())
 			case errors.Is(err, errExperimentConflict):
@@ -213,6 +218,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil
 	handle("DELETE /api/experiments/{id}/participants/{userId}", managementAccess, h.RemoveParticipant)
 	handle("GET /api/experiments/{id}/courses", middlewares, h.ListCourses)
 	handle("POST /api/experiments/{id}/courses", managementAccess, h.AddCourses)
+	handle("PUT /api/experiments/{id}/courses/{courseId}/replacement", managementAccess, h.ReplaceCourse)
 	handle("DELETE /api/experiments/{id}/courses/{courseId}", managementAccess, h.RemoveCourse)
 }
 
@@ -651,4 +657,42 @@ func courseAssignmentResponse(assignment CourseAssignment) experimentCourseAssig
 		Course:   assignedCourseResponse(course),
 		LinkedAt: assignment.LinkedAt,
 	}
+}
+
+func (h *Handler) ReplaceCourse(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := auth.UserIDFromContext(ctx)
+	if !ok {
+		h.problemWriter.WriteError(ctx, w, handlerutil.ErrUnauthorized, h.logger)
+		return
+	}
+	var req Replacement
+	req.Actor = actor
+	for _, param := range []struct {
+		value string
+		dst   *uuid.UUID
+	}{{r.PathValue("id"), &req.Experiment}, {r.PathValue("courseId"), &req.Original}, {r.Header.Get("Idempotency-Key"), &req.Key}} {
+		id, err := handlerutil.ParseUUID(param.value)
+		if err != nil {
+			h.problemWriter.WriteError(ctx, w, err, h.logger)
+			return
+		}
+		*param.dst = id
+	}
+	var body struct {
+		Target uuid.UUID `json:"replacementCourseId"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body.Target == uuid.Nil || dec.Decode(new(any)) != io.EOF {
+		h.problemWriter.WriteError(ctx, w, errInvalidExperimentPayload, h.logger)
+		return
+	}
+	req.Target = body.Target
+	res, err := h.service.ReplaceCourse(ctx, req)
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, h.logger)
+		return
+	}
+	handlerutil.WriteJSONResponse(w, http.StatusOK, courseAssignmentResponse(res))
 }

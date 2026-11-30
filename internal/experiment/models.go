@@ -98,6 +98,92 @@ func (ns NullCourseStatus) Value() (driver.Value, error) {
 	return string(ns.CourseStatus), nil
 }
 
+type CourseUsageState string
+
+const (
+	CourseUsageStateNEVERUSED   CourseUsageState = "NEVER_USED"
+	CourseUsageStateUSED        CourseUsageState = "USED"
+	CourseUsageStateUNCONFIRMED CourseUsageState = "UNCONFIRMED"
+)
+
+func (e *CourseUsageState) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = CourseUsageState(s)
+	case string:
+		*e = CourseUsageState(s)
+	default:
+		return fmt.Errorf("unsupported scan type for CourseUsageState: %T", src)
+	}
+	return nil
+}
+
+type NullCourseUsageState struct {
+	CourseUsageState CourseUsageState
+	Valid            bool // Valid is true if CourseUsageState is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullCourseUsageState) Scan(value interface{}) error {
+	if value == nil {
+		ns.CourseUsageState, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.CourseUsageState.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullCourseUsageState) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.CourseUsageState), nil
+}
+
+type ExperimentActivationHistoryState string
+
+const (
+	ExperimentActivationHistoryStateNEVERACTIVATED ExperimentActivationHistoryState = "NEVER_ACTIVATED"
+	ExperimentActivationHistoryStateACTIVATED      ExperimentActivationHistoryState = "ACTIVATED"
+	ExperimentActivationHistoryStateUNCONFIRMED    ExperimentActivationHistoryState = "UNCONFIRMED"
+)
+
+func (e *ExperimentActivationHistoryState) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ExperimentActivationHistoryState(s)
+	case string:
+		*e = ExperimentActivationHistoryState(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ExperimentActivationHistoryState: %T", src)
+	}
+	return nil
+}
+
+type NullExperimentActivationHistoryState struct {
+	ExperimentActivationHistoryState ExperimentActivationHistoryState
+	Valid                            bool // Valid is true if ExperimentActivationHistoryState is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullExperimentActivationHistoryState) Scan(value interface{}) error {
+	if value == nil {
+		ns.ExperimentActivationHistoryState, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ExperimentActivationHistoryState.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullExperimentActivationHistoryState) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ExperimentActivationHistoryState), nil
+}
+
 type ExperimentStatus string
 
 const (
@@ -188,32 +274,57 @@ type CorrectAnswer struct {
 }
 
 type Course struct {
-	ID          uuid.UUID
-	Code        string
-	Title       string
-	Description pgtype.Text
-	Status      CourseStatus
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	ID              uuid.UUID
+	Code            string
+	Title           string
+	Description     pgtype.Text
+	Status          CourseStatus
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+	PresetSelection string
+	PresetID        pgtype.Text
+	UsageState      CourseUsageState
+	FirstUsedAt     pgtype.Timestamptz
+}
+
+type CourseChatBinding struct {
+	ChatID       uuid.UUID
+	UserID       uuid.UUID
+	ExperimentID uuid.UUID
+	CourseID     uuid.UUID
+	PageID       uuid.UUID
 }
 
 type Experiment struct {
-	ID               uuid.UUID
-	CreatedBy        uuid.UUID
-	Name             string
-	Description      pgtype.Text
-	Configuration    []byte
-	Status           ExperimentStatus
-	ScheduledStartAt pgtype.Timestamptz
-	ScheduledEndAt   pgtype.Timestamptz
-	CreatedAt        pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
+	ID                     uuid.UUID
+	CreatedBy              uuid.UUID
+	Name                   string
+	Description            pgtype.Text
+	Configuration          []byte
+	Status                 ExperimentStatus
+	ScheduledStartAt       pgtype.Timestamptz
+	ScheduledEndAt         pgtype.Timestamptz
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	ActivationHistoryState ExperimentActivationHistoryState
+	FirstActivatedAt       pgtype.Timestamptz
 }
 
 type ExperimentCourse struct {
 	ExperimentID uuid.UUID
 	CourseID     uuid.UUID
 	LinkedAt     pgtype.Timestamptz
+}
+
+type ExperimentCourseReplacementOperation struct {
+	ActorID          uuid.UUID
+	ExperimentID     uuid.UUID
+	OriginalCourseID uuid.UUID
+	IdempotencyKey   uuid.UUID
+	RequestHash      []byte
+	ResponseBody     []byte
+	CreatedAt        pgtype.Timestamptz
+	ExpiresAt        pgtype.Timestamptz
 }
 
 type ExperimentParticipant struct {
@@ -231,6 +342,7 @@ type Message struct {
 	Role        string
 	Status      string
 	CreatedAt   pgtype.Timestamptz
+	ErrorCode   pgtype.Text
 }
 
 type OauthAccount struct {
@@ -273,6 +385,7 @@ type Page struct {
 	DisplayOrder int32
 	CreatedAt    pgtype.Timestamptz
 	UpdatedAt    pgtype.Timestamptz
+	Presentation []byte
 }
 
 type PageBlock struct {
@@ -287,13 +400,14 @@ type PageBlock struct {
 }
 
 type PageProgress struct {
-	StudentID   uuid.UUID
-	PageID      uuid.UUID
-	CourseID    uuid.UUID
-	ReachedAt   pgtype.Timestamptz
-	CompletedAt pgtype.Timestamptz
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	StudentID    uuid.UUID
+	ExperimentID uuid.UUID
+	PageID       uuid.UUID
+	CourseID     uuid.UUID
+	ReachedAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
 }
 
 type PageVisit struct {

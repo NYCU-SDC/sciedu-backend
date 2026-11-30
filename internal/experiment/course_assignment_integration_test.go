@@ -64,7 +64,7 @@ func TestAPICourseAssignmentLifecycle(t *testing.T) {
 	}{
 		{status: StatusDraft, wantAddCode: http.StatusOK, wantDeleteCode: http.StatusNoContent},
 		{status: StatusScheduled, wantAddCode: http.StatusOK, wantDeleteCode: http.StatusNoContent},
-		{status: StatusActive, wantAddCode: http.StatusOK, wantDeleteCode: http.StatusConflict},
+		{status: StatusActive, wantAddCode: http.StatusConflict, wantDeleteCode: http.StatusConflict},
 		{status: StatusCompleted, wantAddCode: http.StatusConflict, wantDeleteCode: http.StatusConflict},
 		{status: StatusArchived, wantAddCode: http.StatusConflict, wantDeleteCode: http.StatusConflict},
 	}
@@ -261,4 +261,37 @@ func TestAPIStudentCourseListAccessWindow(t *testing.T) {
 
 	code, body := callExperimentAPI(t, mux, http.MethodGet, "/api/experiments/"+uuid.NewString()+"/courses", "")
 	assert.Equal(t, http.StatusNotFound, code, "response body: %s", body)
+}
+
+func TestActivationSerializesWithReplacement(t *testing.T) {
+	pool := newExperimentIntegrationPool(t)
+	actor := seedExperimentAPIActor(t, pool)
+	exp := seedExperimentForUpdate(t, pool, actor, StatusScheduled, "concurrent activation", time.Now(), time.Now().Add(time.Hour), Configuration{MaxAttempts: 1, GradingMode: GradingModeManual, CorrectAnswerReleaseMode: CorrectAnswerReleaseNever})
+	source := seedAssignmentCourse(t, pool, CourseStatusPUBLISHED)
+	target := seedAssignmentCourse(t, pool, CourseStatusPUBLISHED)
+	_, err := pool.Exec(t.Context(), "INSERT INTO experiment_courses(experiment_id,course_id) VALUES ($1,$2)", exp, source)
+	require.NoError(t, err)
+	service := NewService(NewStore(pool), nil)
+	start := make(chan struct{})
+	activated, replaced := make(chan error, 1), make(chan error, 1)
+	go func() { <-start; _, err := service.UpdateStatus(t.Context(), exp, StatusActive); activated <- err }()
+	go func() {
+		<-start
+		_, err := service.ReplaceCourse(t.Context(), Replacement{Actor: actor, Experiment: exp, Original: source, Target: target, Key: uuid.New()})
+		replaced <- err
+	}()
+	close(start)
+	require.NoError(t, <-activated)
+	assigned := target
+	if err := <-replaced; err != nil {
+		require.ErrorIs(t, err, errExperimentConflict)
+		assigned = source
+	}
+	var linked uuid.UUID
+	var used bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT course_id, usage_state='USED' AND first_used_at IS NOT NULL
+ FROM experiment_courses JOIN courses ON courses.id=course_id WHERE experiment_id=$1`, exp).Scan(&linked, &used))
+	require.Equal(t, assigned, linked)
+	require.True(t, used)
+	require.Equal(t, 1, countCourseAssignments(t, pool, exp))
 }

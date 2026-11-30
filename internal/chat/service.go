@@ -31,6 +31,7 @@ type ChatQuerier interface {
 }
 
 type ChatService struct {
+	db        chatDB
 	provider  LLMProvider
 	querier   ChatQuerier
 	streamHub *StreamHub
@@ -58,6 +59,7 @@ type ChatReturn struct {
 }
 
 type MessageReturn struct {
+	ErrorCode  string        `json:"errorCode,omitempty"`
 	ID         uuid.UUID     `json:"id"`
 	Content    string        `json:"content"`
 	Parts      []MessagePart `json:"parts,omitempty"`
@@ -74,8 +76,8 @@ type CreateMessageReturn struct {
 	ReplyMessageID uuid.UUID     `json:"replyMessageID"`
 }
 
-func NewService(provider LLMProvider, querier ChatQuerier, streamHub *StreamHub, logger *zap.Logger) *ChatService {
-	return &ChatService{
+func NewService(db chatDB, provider LLMProvider, querier ChatQuerier, streamHub *StreamHub, logger *zap.Logger) *ChatService {
+	return &ChatService{db: db,
 		provider:  provider,
 		querier:   querier,
 		streamHub: streamHub,
@@ -95,13 +97,16 @@ func (s *ChatService) CreateChat(ctx context.Context, userID uuid.UUID) (uuid.UU
 }
 
 func (s *ChatService) fetchMessages(ctx context.Context, chatID uuid.UUID) ([]MessageReturn, error) {
-	messages, err := s.querier.GetMessages(ctx, chatID)
+	return s.messagesFrom(ctx, s.querier, chatID)
+}
+func (s *ChatService) messagesFrom(ctx context.Context, q ChatQuerier, chatID uuid.UUID) ([]MessageReturn, error) {
+	messages, err := q.GetMessages(ctx, chatID)
 	if err != nil {
 		return nil, databaseutil.WrapDBErrorWithKeyValue(err, "messages", "chat_id", chatID.String(), s.logger, "get messages")
 	}
 	result := make([]MessageReturn, 0, len(messages))
 	for _, msg := range messages {
-		ret := MessageReturn{
+		ret := MessageReturn{ErrorCode: msg.ErrorCode.String,
 			ID:        msg.ID,
 			Content:   msg.Content.String,
 			Role:      MessageRole(msg.Role),
@@ -216,22 +221,70 @@ func (s *ChatService) DeleteChat(ctx context.Context, chatID uuid.UUID, userID u
 
 func (s *ChatService) CreateMessage(ctx context.Context, userID uuid.UUID, chatID uuid.UUID, content string, previousID uuid.UUID, preset string) (CreateMessageReturn, error) {
 
-	chat, err := s.querier.GetChatByUser(ctx, GetChatByUserParams{
+	var accepted acceptedMessage
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		q := New(tx)
+		scope, err := q.ChatScope(ctx, ChatScopeParams{ChatID: chatID, UserID: userID})
+		bound := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if bound {
+			if err := requireStudent(ctx, q, userID); err != nil {
+				return err
+			}
+			exp, err := q.LockChatExperiment(ctx, scope.ExperimentID)
+			if err != nil {
+				return scopeError(err)
+			}
+			if !exp.Writable {
+				return readOnly
+			}
+			settings, err := pageSettings(ctx, q, userID, CourseContext(scope))
+			if err != nil {
+				return err
+			}
+			if settings.PresetSelection != "SELECTED" || !settings.PresetID.Valid || settings.PresetID.String == "" {
+				return presetUnavailable
+			}
+			preset = settings.PresetID.String
+		}
+		accepted, err = s.acceptMessage(ctx, q, userID, chatID, content, previousID, preset, bound)
+		return err
+	})
+	if err != nil {
+		return CreateMessageReturn{}, err
+	}
+	id := accepted.result.ReplyMessageID
+	stream := s.streamHub.CreateStream(id)
+	go s.streamProcessor(context.Background(), chatID, id, stream, accepted.request, accepted.title)
+	return accepted.result, nil
+}
+
+type acceptedMessage struct {
+	result  CreateMessageReturn
+	request AgentsRequest
+	title   bool
+}
+
+func (s *ChatService) acceptMessage(ctx context.Context, q ChatQuerier, userID, chatID uuid.UUID, content string, previousID uuid.UUID, preset string, bound bool) (acceptedMessage, error) {
+
+	chat, err := q.GetChatByUser(ctx, GetChatByUserParams{
 		ID:     chatID,
 		UserID: userID,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return CreateMessageReturn{}, handlerutil.NewNotFoundError("chat", "chat_id", chatID.String(), "")
+			return acceptedMessage{}, handlerutil.NewNotFoundError("chat", "chat_id", chatID.String(), "")
 		}
-		return CreateMessageReturn{}, databaseutil.WrapDBErrorWithKeyValue(err, "chat", "chat_id", chatID.String(), s.logger, "get chat")
+		return acceptedMessage{}, databaseutil.WrapDBErrorWithKeyValue(err, "chat", "chat_id", chatID.String(), s.logger, "get chat")
 	}
 	if chat.ID == uuid.Nil {
-		return CreateMessageReturn{}, handlerutil.NewNotFoundError("chat", "chat_id", chatID.String(), "")
+		return acceptedMessage{}, handlerutil.NewNotFoundError("chat", "chat_id", chatID.String(), "")
 	}
 
 	// Create message in DB
-	userMessage, err := s.querier.CreateMessage(ctx, CreateMessageParams{
+	userMessage, err := q.CreateMessage(ctx, CreateMessageParams{
 		ChatID: chatID,
 		Content: pgtype.Text{
 			String: content,
@@ -245,17 +298,17 @@ func (s *ChatService) CreateMessage(ctx context.Context, userID uuid.UUID, chatI
 		},
 	})
 	if err != nil {
-		return CreateMessageReturn{}, databaseutil.WrapDBError(err, s.logger, "create message")
+		return acceptedMessage{}, databaseutil.WrapDBError(err, s.logger, "create message")
 	}
 
-	allMessages, err := s.fetchMessages(ctx, chatID)
+	allMessages, err := s.messagesFrom(ctx, q, chatID)
 	if err != nil {
-		return CreateMessageReturn{}, err
+		return acceptedMessage{}, err
 	}
 	history := createChatHistory(allMessages)
 
 	// create response message in DB
-	llmMessage, err := s.querier.CreateMessage(ctx, CreateMessageParams{
+	llmMessage, err := q.CreateMessage(ctx, CreateMessageParams{
 		ChatID: chatID,
 		Content: pgtype.Text{
 			String: "",
@@ -269,7 +322,7 @@ func (s *ChatService) CreateMessage(ctx context.Context, userID uuid.UUID, chatI
 		},
 	})
 	if err != nil {
-		return CreateMessageReturn{}, databaseutil.WrapDBError(err, s.logger, "create response message")
+		return acceptedMessage{}, databaseutil.WrapDBError(err, s.logger, "create response message")
 	}
 
 	// update chat
@@ -279,11 +332,11 @@ func (s *ChatService) CreateMessage(ctx context.Context, userID uuid.UUID, chatI
 		newTitle = truncateTitle(content)
 		createTitle = true
 	}
-	if _, err = s.querier.UpdateChat(ctx, UpdateChatParams{
+	if _, err = q.UpdateChat(ctx, UpdateChatParams{
 		ID:    chatID,
 		Title: newTitle,
 	}); err != nil {
-		return CreateMessageReturn{}, databaseutil.WrapDBError(err, s.logger, "update chat title")
+		return acceptedMessage{}, databaseutil.WrapDBError(err, s.logger, "update chat title")
 	}
 
 	// create provider request
@@ -295,10 +348,9 @@ func (s *ChatService) CreateMessage(ctx context.Context, userID uuid.UUID, chatI
 		User:     userID.String(),
 	}
 
-	streamEvent := s.streamHub.CreateStream(llmMessage.ID)
-	go s.streamProcessor(context.Background(), chatID, llmMessage.ID, streamEvent, providerReq, createTitle)
+	providerReq.CourseBound = bound
 
-	return CreateMessageReturn{
+	return acceptedMessage{request: providerReq, title: createTitle, result: CreateMessageReturn{
 		Message: MessageReturn{
 			ID:         userMessage.ID,
 			Content:    userMessage.Content.String,
@@ -308,7 +360,7 @@ func (s *ChatService) CreateMessage(ctx context.Context, userID uuid.UUID, chatI
 			PreviousID: previousID, //!
 		},
 		ReplyMessageID: llmMessage.ID,
-	}, nil
+	}}, nil
 
 }
 
@@ -324,6 +376,9 @@ func (s *ChatService) Stream(ctx context.Context, userID uuid.UUID, messageID uu
 		return true, nil, errorStream(databaseutil.WrapDBErrorWithKeyValue(err, "message", "message_id", messageID.String(), s.logger, "get stream message")), func() {}
 	}
 
+	if msg.Role != string(MessageRoleAssistant) {
+		return false, nil, nil, func() {}
+	}
 	streamEvent, ok := s.streamHub.GetStream(messageID)
 	if ok {
 		llmCh, errCh, cancel := streamEvent.Subscribe()
@@ -341,6 +396,9 @@ func (s *ChatService) Stream(ctx context.Context, userID uuid.UUID, messageID uu
 		}
 		return true, completedStream(msg.Content.String), closedErrorStream(), func() {}
 	case MessageStatusError:
+		if msg.ErrorCode.Valid && msg.ErrorCode.String != "stream_error" {
+			return true, nil, errorStream(courseError(msg.ErrorCode.String)), func() {}
+		}
 		return true, nil, errorStream(fmt.Errorf("message stream failed")), func() {}
 	default:
 		return true, nil, errorStream(fmt.Errorf("message stream is unavailable")), func() {}
@@ -349,6 +407,7 @@ func (s *ChatService) Stream(ctx context.Context, userID uuid.UUID, messageID uu
 
 func (s *ChatService) streamProcessor(ctx context.Context, chatID uuid.UUID, messageID uuid.UUID, streamEvent *StreamEvent, providerReq AgentsRequest, createTitle bool) {
 	llmCh, errCh := s.provider.Stream(ctx, providerReq)
+	var replyCode string
 	endFlag := false
 	for !endFlag && (llmCh != nil || errCh != nil) {
 		select {
@@ -369,6 +428,12 @@ func (s *ChatService) streamProcessor(ctx context.Context, chatID uuid.UUID, mes
 				llmCh = nil
 				continue
 			}
+			if chunk.Agentic != nil && chunk.Agentic.Type == AgentEventError {
+				if chunk.Agentic.Code == "" {
+					chunk.Agentic.Code = "stream_error"
+				}
+				replyCode = chunk.Agentic.Code
+			}
 			if err := streamEvent.Apply(chunk); err != nil {
 				streamEvent.Fail(err)
 				endFlag = true
@@ -384,6 +449,7 @@ func (s *ChatService) streamProcessor(ctx context.Context, chatID uuid.UUID, mes
 
 	status, fullChunk, agenticData, agentic, err := streamEvent.Get()
 	if err != nil {
+		replyCode = streamCode(err)
 		SSEError(err, s.logger)
 	}
 	// Use a fresh context so client disconnect doesn't prevent persisting the final state.
@@ -404,6 +470,7 @@ func (s *ChatService) streamProcessor(ctx context.Context, chatID uuid.UUID, mes
 			Valid:  true,
 		},
 		Status:      string(status),
+		ErrorCode:   pgtype.Text{String: replyCode, Valid: status == MessageStatusError && replyCode != ""},
 		AgenticData: encodedAgenticData,
 	})
 	if err != nil {

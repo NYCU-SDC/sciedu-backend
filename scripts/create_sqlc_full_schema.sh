@@ -110,7 +110,16 @@ EOF
     done <<< "${PACKAGE_QUERIES[$PACKAGE_DIR]}"
 
     cat >> "$SQLC_YAML" << EOF
-    schema: "$OUTPUT_FILE"
+    schema:
+      - "$OUTPUT_FILE"
+EOF
+    if [[ "$PACKAGE_NAME" == "experiment" || "$PACKAGE_NAME" == "chat" ]]; then
+        cat >> "$SQLC_YAML" <<EOF
+      - "./internal/experiment/material_settings.sql"
+      - "./internal/database/migrations/25_experiment_lifecycle_and_course_chat.up.sql"
+EOF
+    fi
+    cat >> "$SQLC_YAML" <<EOF
     gen:
       go:
         package: "$PACKAGE_NAME"
