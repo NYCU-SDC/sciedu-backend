@@ -89,7 +89,7 @@ func TestAssembleDocumentClassifiesBlocksAndDedupesResources(t *testing.T) {
 	assert.Len(t, doc.Resources.Questions[0].Options, 2)
 }
 
-func TestAssembleDocumentSelectedPresetStubsAvailability(t *testing.T) {
+func TestAssembleDocumentSelectedPresetLeavesAvailabilityToService(t *testing.T) {
 	doc, err := assembleDocument(documentParts{
 		header: Course{
 			ID:              uuid.New(),
@@ -101,8 +101,8 @@ func TestAssembleDocumentSelectedPresetStubsAvailability(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, doc.Preset.PresetID)
 	assert.Equal(t, "preset-x", *doc.Preset.PresetID)
-	require.NotNil(t, doc.Preset.Availability)
-	assert.Equal(t, "AVAILABLE", *doc.Preset.Availability)
+	// Availability is computed by the service against the catalog, not by assembly.
+	assert.Nil(t, doc.Preset.Availability)
 }
 
 func TestAssembleDocumentEditabilitySeam(t *testing.T) {

@@ -59,7 +59,7 @@ func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorD
 		return EditorDocument{}, err
 	}
 
-	return assembleDocument(documentParts{
+	doc, err := assembleDocument(documentParts{
 		header:   header,
 		pages:    pages,
 		blocks:   blocks,
@@ -67,6 +67,29 @@ func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorD
 		question: questions,
 		options:  options,
 	})
+	if err != nil {
+		return EditorDocument{}, err
+	}
+	s.applyPresetAvailability(ctx, &doc)
+	return doc, nil
+}
+
+// applyPresetAvailability resolves a SELECTED preset's availability against the
+// catalog: AVAILABLE when present, REMOVED when absent, UNKNOWN when the catalog
+// cannot be reached. It never changes the persisted selection.
+func (s *Service) applyPresetAvailability(ctx context.Context, doc *EditorDocument) {
+	if doc.Preset.Selection != "SELECTED" || doc.Preset.PresetID == nil {
+		return
+	}
+	availability := "UNKNOWN"
+	if available, err := s.catalog.Lookup(ctx, *doc.Preset.PresetID); err == nil {
+		if available {
+			availability = "AVAILABLE"
+		} else {
+			availability = "REMOVED"
+		}
+	}
+	doc.Preset.Availability = &availability
 }
 
 // SaveInput carries everything SaveDocument needs to replay idempotently and
@@ -161,6 +184,7 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 		return SaveResult{}, err
 	}
 	editorDoc.Warnings = append(editorDoc.Warnings, presetWarnings...)
+	s.applyPresetAvailability(ctx, &editorDoc)
 	body, err := json.Marshal(editorDoc)
 	if err != nil {
 		return SaveResult{}, err
@@ -244,6 +268,7 @@ func (s *Service) runCopy(ctx context.Context, in CopyInput, recordID uuid.UUID)
 			Message: "correct answers are not included in copied courses",
 		})
 	}
+	s.applyPresetAvailability(ctx, &doc)
 
 	body, err := json.Marshal(doc)
 	if err != nil {

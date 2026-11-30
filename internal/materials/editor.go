@@ -344,11 +344,9 @@ func buildPresetState(selection string, presetID pgtype.Text) presetState {
 	if selection == "SELECTED" && presetID.Valid {
 		id := presetID.String
 		ps.PresetID = &id
-		// D6 stub: the SciLLM catalog is not wired yet, so availability is
-		// reported optimistically. Real lookup lands with preset verification.
-		avail := "AVAILABLE"
-		ps.Availability = &avail
 	}
+	// Availability is computed by the service against the catalog (it never
+	// rewrites the persisted selection); assembly leaves it unset.
 	return ps
 }
 

@@ -76,6 +76,39 @@ func TestCheckPresetNonSelectedSkipsCatalog(t *testing.T) {
 	assert.Empty(t, w)
 }
 
+func TestApplyPresetAvailability(t *testing.T) {
+	ctx := context.Background()
+	id := "preset-x"
+
+	selected := func() *EditorDocument {
+		return &EditorDocument{Preset: presetState{Selection: "SELECTED", PresetID: &id}}
+	}
+
+	t.Run("available", func(t *testing.T) {
+		d := selected()
+		serviceWithCatalog(fakeCatalog{available: true}).applyPresetAvailability(ctx, d)
+		require.NotNil(t, d.Preset.Availability)
+		assert.Equal(t, "AVAILABLE", *d.Preset.Availability)
+	})
+	t.Run("removed", func(t *testing.T) {
+		d := selected()
+		serviceWithCatalog(fakeCatalog{available: false}).applyPresetAvailability(ctx, d)
+		require.NotNil(t, d.Preset.Availability)
+		assert.Equal(t, "REMOVED", *d.Preset.Availability)
+	})
+	t.Run("unreachable is UNKNOWN", func(t *testing.T) {
+		d := selected()
+		serviceWithCatalog(fakeCatalog{err: errors.New("down")}).applyPresetAvailability(ctx, d)
+		require.NotNil(t, d.Preset.Availability)
+		assert.Equal(t, "UNKNOWN", *d.Preset.Availability)
+	})
+	t.Run("unselected is untouched", func(t *testing.T) {
+		d := &EditorDocument{Preset: presetState{Selection: "UNSELECTED"}}
+		serviceWithCatalog(fakeCatalog{available: true}).applyPresetAvailability(ctx, d)
+		assert.Nil(t, d.Preset.Availability)
+	})
+}
+
 func TestDefaultCatalogIsUnreachable(t *testing.T) {
 	// The production default blocks a changed selection with 503.
 	_, err := NewService(nil, nil).checkPreset(context.Background(), presetDoc("SELECTED", "p", true))
