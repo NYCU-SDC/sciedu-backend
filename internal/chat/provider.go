@@ -9,9 +9,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type LLMProvider interface {
+	Presets(context.Context) ([]Preset, error)
 	Stream(ctx context.Context, req AgentsRequest) (<-chan StreamChunk, <-chan error)
 	GetTitle(ctx context.Context, messages []ChatMessage) (string, error)
 }
@@ -151,6 +153,9 @@ func (p *Provider) Stream(ctx context.Context, req AgentsRequest) (<-chan Stream
 			if ctx.Err() != nil {
 				return
 			}
+			if req.CourseBound {
+				err = serviceUnavailable
+			}
 			errs <- err
 			return
 		}
@@ -165,7 +170,16 @@ func (p *Provider) Stream(ctx context.Context, req AgentsRequest) (<-chan Stream
 
 		if resp.StatusCode != http.StatusOK {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-			errs <- fmt.Errorf("upstream status=%d body=%q", resp.StatusCode, string(b))
+			var problem struct{ Code string }
+			_ = json.Unmarshal(b, &problem)
+			switch {
+			case req.CourseBound && resp.StatusCode == 400 && problem.Code == "PRESET_NOT_FOUND":
+				errs <- presetUnavailable
+			case req.CourseBound && (resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout):
+				errs <- serviceUnavailable
+			default:
+				errs <- fmt.Errorf("upstream status %d", resp.StatusCode)
+			}
 			return
 		}
 
@@ -196,8 +210,15 @@ func (p *Provider) Stream(ctx context.Context, req AgentsRequest) (<-chan Stream
 							return
 						}
 					}
-					errs <- fmt.Errorf("upstream closed before finish")
+					if req.CourseBound {
+						errs <- serviceUnavailable
+					} else {
+						errs <- fmt.Errorf("upstream closed before finish")
+					}
 					return
+				}
+				if req.CourseBound {
+					err = serviceUnavailable
 				}
 				errs <- err
 				return
@@ -282,4 +303,49 @@ func (p *Provider) GetTitle(ctx context.Context, messages []ChatMessage) (string
 		return "", fmt.Errorf("failed to decode get-title response: %w", err)
 	}
 	return respData.Title, nil
+}
+
+func (p *Provider) Presets(ctx context.Context) ([]Preset, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpoint+"/admin/presets", nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", catalogUnavailable, err)
+	}
+	req.Header = p.headers.Clone()
+	res, err := p.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", catalogUnavailable, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, catalogUnavailable
+	}
+	var rows []struct {
+		Name        string
+		Description *string
+	}
+	dec := json.NewDecoder(io.LimitReader(res.Body, 4<<20))
+	if err := dec.Decode(&rows); err != nil || rows == nil || dec.Decode(new(any)) != io.EOF {
+		return nil, catalogUnavailable
+	}
+	out := make([]Preset, 0, len(rows))
+	for _, r := range rows {
+		if r.Name == "" || r.Description == nil {
+			return nil, catalogUnavailable
+		}
+		out = append(out, Preset{r.Name, *r.Description})
+	}
+	return out, nil
+}
+func (p *Provider) PresetIDs(ctx context.Context) (map[string]bool, error) {
+	presets, err := p.Presets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[string]bool, len(presets))
+	for _, preset := range presets {
+		ids[preset.ID] = true
+	}
+	return ids, nil
 }

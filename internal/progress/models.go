@@ -287,13 +287,14 @@ type PageBlock struct {
 }
 
 type PageProgress struct {
-	StudentID   uuid.UUID
-	PageID      uuid.UUID
-	CourseID    uuid.UUID
-	ReachedAt   pgtype.Timestamptz
-	CompletedAt pgtype.Timestamptz
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	StudentID    uuid.UUID
+	ExperimentID uuid.UUID
+	PageID       uuid.UUID
+	CourseID     uuid.UUID
+	ReachedAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
 }
 
 type PageVisit struct {
@@ -347,6 +348,7 @@ type User struct {
 	Email       string
 	Name        string
 	AvatarUrl   pgtype.Text
+	GradeLevel  pgtype.Int4
 	Roles       []interface{}
 	LastLoginAt pgtype.Timestamptz
 	DisabledAt  pgtype.Timestamptz

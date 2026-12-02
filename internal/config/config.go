@@ -27,6 +27,7 @@ var (
 )
 
 type Config struct {
+	LLMServiceToken            string `yaml:"llm_service_token" envconfig:"LLM_SERVICE_TOKEN"`
 	Debug                      bool   `yaml:"debug"              envconfig:"DEBUG"`
 	Host                       string `yaml:"host"               envconfig:"HOST"`
 	Port                       string `yaml:"port"               envconfig:"PORT"`
@@ -154,6 +155,7 @@ func FromEnv(config *Config, logger *LogBuffer) (*Config, error) {
 	}
 
 	envConfig := &Config{
+		LLMServiceToken:            os.Getenv("LLM_SERVICE_TOKEN"),
 		Debug:                      os.Getenv("DEBUG") == "true",
 		Host:                       os.Getenv("HOST"),
 		Port:                       os.Getenv("PORT"),
