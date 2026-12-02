@@ -756,6 +756,7 @@ func errorStream(err error) <-chan error {
 	return ch
 }
 
+// mmm
 func closedErrorStream() <-chan error {
 	ch := make(chan error)
 	close(ch)
