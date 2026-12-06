@@ -328,3 +328,26 @@
 ### Next Steps
 
 - The local merge joins the two feature tips. With remote refs unchanged, normal fast-forward publication by the developer suffices.
+
+## [2026-12-06 23:20] Task Record
+
+### Task Description
+
+- Resolve the recurring add/add conflict and verify the user's exact `git pull` command on `fix/Deploy`.
+
+### Actions Taken
+
+- Used `git status`, `git reflog`, and `git ls-remote` to confirm a new pull had started a rebase after the local merge. Checked the conflict blocks and all six staged source files against the pre-pull commit.
+- Ran `git rebase --abort` to restore the complete merge at `f23d7eb`. In the repository-local Git configuration, set `branch.fix/Deploy.rebase=false` for this branch. Appended this entry to `reports/report-asciibase64-codex-gpt-6.md`.
+
+### Attempted Methods
+
+- Ran plain `git pull` against the configured upstream. It exited successfully with `Already up to date.` Both remote tips remained ancestors of the local branch and the index contained no unmerged paths.
+
+### Issues & Blockers
+
+- The repository default `pull.rebase=true` had replayed commits across the local merge and stopped at `25cc437`. Ancestry checks alone in the previous investigation had not tested that pull behavior.
+
+### Next Steps
+
+- No further conflict resolution is pending for the verified remote tips.
