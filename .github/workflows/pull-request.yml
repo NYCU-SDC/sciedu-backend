@@ -196,7 +196,7 @@ jobs:
                 setup_domain: {
                   enable: true,
                   title: "Endpoint",
-                  name: "pr-${{ github.event.pull_request.number }}.sciedu.sdc.nycu.club",
+                  name: "*.sciedu.sdc.nycu.club",
                   value: "default-eng-deploy:internal"
                 }
               }
