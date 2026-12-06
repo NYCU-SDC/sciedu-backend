@@ -351,3 +351,49 @@
 ### Next Steps
 
 - No further conflict resolution is pending for the verified remote tips.
+
+## [2026-12-06 23:35] Task Record
+
+### Task Description
+
+- Explain why dev deployment run 47666856929 failed after the successful PR #77 snapshot.
+
+### Actions Taken
+
+- Compared the build and deploy logs from both GitHub Actions runs and read the workflow files at their respective commits. The only file edited for this investigation was `reports/report-asciibase64-codex-gpt-6.md`.
+
+### Attempted Methods
+
+- Used `gh run view`, `gh run list`, and the GitHub job logs to trace the builds. Both ran on Ubuntu 26.04. The PR build explicitly disabled cgo and deployed `:pr-77` successfully. After merge, the main workflow built `:dev` separately with cgo enabled. Compose pulled the backend image and reported PostgreSQL healthy before the backend exited 132.
+
+### Issues & Blockers
+
+- Exit 132 is consistent with SIGILL. The dev host's kernel trap and faulting instruction are unverified. A read-only curl request to the dev health endpoint failed during DNS resolution from this client, so current public availability could not be determined.
+
+### Next Steps
+
+- If a fix is requested, apply the PR's tested Linux amd64 build flags in the dev workflow, rebuild the dev image, and verify the new backend's health.
+
+## [2026-12-06 23:38] Task Record
+
+### Task Description
+
+- Fix the dev backend image build on the local `fix/Deploy` branch after deployment run 47666856929 exited 132.
+
+### Actions Taken
+
+- Updated the Go build command in `.github/workflows/main.yml` to match the successful PR snapshot build. Appended the validation results to `reports/report-asciibase64-codex-gpt-6.md`.
+
+### Attempted Methods
+
+- Parsed the two workflow files and confirmed that their image jobs use identical Go build commands. Generated sources in a clean temporary copy with `make gen`, sqlc v1.28.0 and Go 1.25.1.
+- Built the Linux binary and checked it with `file` and `go version -m`. It is a statically linked x86-64 ELF built with `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, and `GOAMD64=v1`. The default unit suite passed with cgo disabled on the local host.
+- Fetched `origin/main` at `e726508` and verified its tracked tree matches the feature branch's HEAD before this change.
+
+### Issues & Blockers
+
+- Runtime health on the dev host can be verified after deployment of the rebuilt image.
+
+### Next Steps
+
+- After merge to main, check the dev deployment job and the backend's `/api/healthz` endpoint.
