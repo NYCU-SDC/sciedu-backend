@@ -304,3 +304,27 @@
 ### Next Steps
 
 - After continuing the rebase, verify the branch ancestry, clean index, and absence of conflict markers before any human publication.
+
+## [2026-12-06 23:14] Task Record
+
+### Task Description
+
+- Resolve the repeated report conflict on `fix/Deploy` and reconcile the local and published feature histories.
+
+### Actions Taken
+
+- Checked `git status`, the rebase todo, index stages, and live refs with `git ls-remote`. The rebase was replaying main's `25cc437` onto the older published feature tip `7b091c7`. Local commit `aeb6dd3` already contained main, both report histories, and the snapshot workflow.
+- Verified the working report held exactly the automatic conflict markers and the six staged source files matched the pre-rebase commit. Used `git merge-tree` in temporary object storage to verify the intended merge preserved the entire tree.
+- Returned to the verified pre-rebase state and merged the published feature tip into it. Both `git diff --cached --exit-code aeb6dd3` and `git diff --exit-code` passed before this entry was appended. Only `reports/report-asciibase64-codex-gpt-6.md` gained content.
+
+### Attempted Methods
+
+- An initial inspection counted Git’s repeated listing of the unmerged path as two entries. The index blobs and working bytes confirmed it was the same report.
+
+### Issues & Blockers
+
+- Rebasing onto the older remote feature tip had replayed changes already present in the locally resolved tree.
+
+### Next Steps
+
+- The local merge joins the two feature tips. With remote refs unchanged, normal fast-forward publication by the developer suffices.
