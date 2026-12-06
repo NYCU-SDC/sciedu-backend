@@ -61,6 +61,11 @@ jobs:
         with:
           mockery-version: "2.53.5"
 
+      - name: Test snapshot backend
+        run: |
+          make gen
+          CGO_ENABLED=0 GOAMD64=v1 make test
+
   Build-Push-Image:
     needs: [Lint, Test]
     runs-on: ubuntu-latest
@@ -87,7 +92,7 @@ jobs:
         run: |
           go mod download
           make gen
-          env GOOS=linux go build -o bin/backend cmd/backend/main.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -o bin/backend cmd/backend/main.go
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
