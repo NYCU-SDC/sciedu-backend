@@ -130,7 +130,7 @@ func TestServiceAddCourses(t *testing.T) {
 	}{
 		{name: "draft accepts draft and published courses", status: StatusDraft, requestIDs: []uuid.UUID{highID, lowID}, candidates: []AssignedCourse{{ID: lowID, Status: CourseStatusDRAFT}, {ID: highID, Status: CourseStatusPUBLISHED}}, wantAdd: true},
 		{name: "scheduled accepts courses", status: StatusScheduled, requestIDs: []uuid.UUID{lowID}, candidates: []AssignedCourse{{ID: lowID, Status: CourseStatusDRAFT}}, wantAdd: true},
-		{name: "active accepts courses", status: StatusActive, requestIDs: []uuid.UUID{lowID}, candidates: []AssignedCourse{{ID: lowID, Status: CourseStatusPUBLISHED}}, wantAdd: true},
+		{name: "active freezes courses", status: StatusActive, requestIDs: []uuid.UUID{lowID}, wantError: errExperimentConflict},
 		{name: "completed rejects", status: StatusCompleted, requestIDs: []uuid.UUID{lowID}, wantError: errExperimentConflict},
 		{name: "archived rejects", status: StatusArchived, requestIDs: []uuid.UUID{lowID}, wantError: errExperimentConflict},
 		{name: "archived course rejects", status: StatusDraft, requestIDs: []uuid.UUID{lowID}, candidates: []AssignedCourse{{ID: lowID, Status: CourseStatusARCHIVED}}, wantError: errExperimentConflict},

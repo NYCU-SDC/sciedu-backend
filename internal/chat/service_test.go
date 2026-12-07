@@ -35,7 +35,7 @@ func TestChatServiceDeleteChat(t *testing.T) {
 				deleteRowsAffected: tt.rowsAffected,
 				deleteErr:          tt.deleteErr,
 			}
-			service := NewService(nil, querier, NewStreamHub(), zap.NewNop())
+			service := NewService(nil, nil, querier, NewStreamHub(), zap.NewNop())
 
 			err := service.DeleteChat(t.Context(), chatID, userID)
 			if tt.wantError {
@@ -91,7 +91,7 @@ func TestStreamProcessorPersistsFinalAgenticDataWithoutDeltas(t *testing.T) {
 	querier := &fakeChatQuerier{}
 	hub := NewStreamHub()
 	stream := hub.CreateStream(messageID)
-	service := NewService(provider, querier, hub, zap.NewNop())
+	service := NewService(nil, provider, querier, hub, zap.NewNop())
 
 	service.streamProcessor(t.Context(), chatID, messageID, stream, AgentsRequest{}, false)
 
@@ -167,7 +167,7 @@ func TestChatServiceReturnsAgenticSnapshots(t *testing.T) {
 				_, _, want, _, _ = stream.Get()
 			}
 			querier := &fakeChatQuerier{chat: Chat{ID: chatID}, messages: []Message{msg}}
-			service := NewService(nil, querier, hub, zap.NewNop())
+			service := NewService(nil, nil, querier, hub, zap.NewNop())
 			_, messages, err := service.GetChat(t.Context(), uuid.New(), chatID)
 			require.NoError(t, err)
 			require.Len(t, messages, 1)
@@ -235,6 +235,7 @@ func (q *fakeChatQuerier) UpdateMessage(_ context.Context, params UpdateMessageP
 }
 
 type fakeLLMProvider struct {
+	LLMProvider
 	chunks []StreamChunk
 	err    error
 }

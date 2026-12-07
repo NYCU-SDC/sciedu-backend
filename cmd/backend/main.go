@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"sciedu-backend/internal/auth"
 	"sciedu-backend/internal/chat"
@@ -74,9 +75,15 @@ func main() {
 	contentHandler := content.NewHandler(contentService, logger)
 
 	chatQueriers := chat.New(pool)
-	chatProvider := chat.NewProvider(cfg.LLMURL, &http.Client{}, nil)
+	llmHeaders := make(http.Header)
+	if cfg.LLMServiceToken != "" {
+		llmHeaders.Set("Authorization", "Bearer "+cfg.LLMServiceToken)
+	}
+	llmTransport := http.DefaultTransport.(*http.Transport).Clone()
+	llmTransport.ResponseHeaderTimeout = 30 * time.Second
+	chatProvider := chat.NewProvider(cfg.LLMURL, &http.Client{Transport: llmTransport}, llmHeaders)
 	chatStreamHub := chat.NewStreamHub()
-	chatService := chat.NewService(chatProvider, chatQueriers, chatStreamHub, logger)
+	chatService := chat.NewService(pool, chatProvider, chatQueriers, chatStreamHub, logger)
 	chatHandler := chat.NewHandler(chatService, logger)
 	mux := http.NewServeMux()
 
@@ -111,7 +118,7 @@ func main() {
 	userService := user.NewService(userStore, logger)
 	userHandler := user.NewHandler(userService, logger)
 	experimentStore := experiment.NewStore(pool)
-	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger)
+	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger).WithPresetCatalog(chatProvider.PresetIDs)
 	experimentHandler := experiment.NewHandler(experimentService, logger)
 
 	courseStore := course.NewStore(pool)
@@ -145,7 +152,7 @@ func main() {
 	experimentHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	questionHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	contentHandler.RegisterRoutes(mux, protectedMiddlewareSet)
-	chatHandler.RegisterRoutes(mux, protectedMiddlewareSet)
+	chatHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	pageHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	pageVisitHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	progressHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
