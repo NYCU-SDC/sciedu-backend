@@ -95,23 +95,25 @@ func TestValidateAndNormalizePresetTriState(t *testing.T) {
 	assert.Equal(t, "preset-x", *out.presetID)
 
 	// Explicit null clears to UNSELECTED.
-	cleared := base
-	raw := json.RawMessage("null")
-	cleared.PresetID = &raw
+	cleared := mustDoc(t, withPresetID(onePageDoc(), "null"))
 	out, err = validateAndNormalize(cleared, header)
 	require.NoError(t, err)
 	assert.Equal(t, "UNSELECTED", out.presetSelection)
 	assert.Nil(t, out.presetID)
 
 	// A value sets SELECTED.
-	set := base
-	val := json.RawMessage(`"preset-y"`)
-	set.PresetID = &val
+	set := mustDoc(t, withPresetID(onePageDoc(), `"preset-y"`))
 	out, err = validateAndNormalize(set, unselectedHeader())
 	require.NoError(t, err)
 	assert.Equal(t, "SELECTED", out.presetSelection)
 	require.NotNil(t, out.presetID)
 	assert.Equal(t, "preset-y", *out.presetID)
+}
+
+// withPresetID injects a presetId field into a document JSON body so the
+// tri-state is exercised through a real json decode.
+func withPresetID(body, raw string) string {
+	return strings.Replace(body, `"schemaVersion": 2,`, `"schemaVersion": 2,`+"\n  \"presetId\": "+raw+",", 1)
 }
 
 func TestValidateAndNormalizeErrors(t *testing.T) {

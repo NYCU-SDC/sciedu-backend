@@ -3,6 +3,7 @@ package materials
 import (
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -28,9 +29,30 @@ type documentInput struct {
 	Title         string          `json:"title"`
 	Description   *string         `json:"description"`
 	Presentation  json.RawMessage `json:"presentation"`
-	// Tri-state via *RawMessage: absent=preserve, null=clear, value=set.
-	PresetID *json.RawMessage `json:"presetId"`
-	Pages    []pageInput      `json:"pages"`
+	PresetID      optionalString  `json:"presetId"`
+	Pages         []pageInput     `json:"pages"`
+}
+
+// optionalString distinguishes an absent JSON key, an explicit null, and a
+// value. json calls UnmarshalJSON for null on a value field but not for an
+// absent key, so present stays false only when the key is omitted.
+type optionalString struct {
+	present bool
+	value   *string
+}
+
+func (o *optionalString) UnmarshalJSON(b []byte) error {
+	o.present = true
+	if string(b) == "null" {
+		o.value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	o.value = &s
+	return nil
 }
 
 type pageInput struct {
@@ -112,13 +134,13 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 	if doc.SchemaVersion != 2 {
 		return out, fmt.Errorf("%w: schemaVersion must be 2", ErrInvalidInput)
 	}
-	if l := len(doc.Code); l < 1 || l > 100 {
+	if l := utf8.RuneCountInString(doc.Code); l < 1 || l > 100 {
 		return out, fmt.Errorf("%w: code length out of range", ErrInvalidInput)
 	}
-	if l := len(doc.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(doc.Title); l < 1 || l > 200 {
 		return out, fmt.Errorf("%w: title length out of range", ErrInvalidInput)
 	}
-	if doc.Description != nil && len(*doc.Description) > 4000 {
+	if doc.Description != nil && utf8.RuneCountInString(*doc.Description) > 4000 {
 		return out, fmt.Errorf("%w: description too long", ErrInvalidInput)
 	}
 	if len(doc.Presentation) == 0 {
@@ -193,7 +215,7 @@ func normalizePage(
 	out *normalizedDoc,
 ) (normalizedPage, error) {
 	var np normalizedPage
-	if l := len(pg.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(pg.Title); l < 1 || l > 200 {
 		return np, fmt.Errorf("%w: page title length out of range", ErrInvalidInput)
 	}
 	if len(pg.Blocks) > maxBlocksPerPage {
@@ -449,8 +471,8 @@ func claimNodeIDs(nodes []pageNodeLite, claim func(uuid.UUID, string) error) err
 	return nil
 }
 
-func resolvePreset(raw *json.RawMessage, header Course) (selection string, presetID *string, changed bool, err error) {
-	if raw == nil {
+func resolvePreset(p optionalString, header Course) (selection string, presetID *string, changed bool, err error) {
+	if !p.present {
 		// Omitted: preserve the current selection.
 		sel := header.PresetSelection
 		if sel == "" {
@@ -462,12 +484,12 @@ func resolvePreset(raw *json.RawMessage, header Course) (selection string, prese
 		}
 		return sel, nil, false, nil
 	}
-	trimmed := string(*raw)
-	if trimmed == "null" {
+	if p.value == nil {
+		// Explicit null: clear the selection.
 		return "UNSELECTED", nil, false, nil
 	}
-	var id string
-	if e := json.Unmarshal(*raw, &id); e != nil || id == "" {
+	id := *p.value
+	if id == "" {
 		return "", nil, false, fmt.Errorf("%w: presetId must be a non-empty string or null", ErrInvalidInput)
 	}
 	// Only a first/changed selection is verified against the catalog downstream.
