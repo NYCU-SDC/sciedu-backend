@@ -135,17 +135,20 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		return documentParts{}, err
 	}
 
-	// Reject reuse of a page/block id retired by an earlier save (node ids live in JSONB, untracked).
 	incomingSet := map[uuid.UUID]struct{}{}
-	incoming := make([]uuid.UUID, 0)
+	incomingPages := make([]uuid.UUID, 0, len(doc.pages))
+	incomingBlocks := make([]uuid.UUID, 0)
 	for _, pg := range doc.pages {
 		incomingSet[pg.id] = struct{}{}
-		incoming = append(incoming, pg.id)
+		incomingPages = append(incomingPages, pg.id)
 		for _, b := range pg.blocks {
 			incomingSet[b.id] = struct{}{}
-			incoming = append(incoming, b.id)
+			incomingBlocks = append(incomingBlocks, b.id)
 		}
 	}
+
+	// Reject reuse of a page/block id retired by an earlier save (node ids live in JSONB, untracked).
+	incoming := append(append(make([]uuid.UUID, 0, len(incomingPages)+len(incomingBlocks)), incomingPages...), incomingBlocks...)
 	if len(incoming) > 0 {
 		reused, err := q.CountRetiredIDsInSet(ctx, CountRetiredIDsInSetParams{CourseID: courseID, Column2: incoming})
 		if err != nil {
@@ -153,6 +156,27 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		}
 		if reused > 0 {
 			return documentParts{}, fmt.Errorf("%w: reuse of a deleted page or block id", ErrInvalidInput)
+		}
+	}
+
+	// Reject an incoming id that already belongs to another course; the upsert would otherwise
+	// silently steal that page/block without touching the source course's revision.
+	if len(incomingPages) > 0 {
+		foreign, err := q.CountForeignPageIDs(ctx, CountForeignPageIDsParams{CourseID: courseID, Column2: incomingPages})
+		if err != nil {
+			return documentParts{}, err
+		}
+		if foreign > 0 {
+			return documentParts{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
+		}
+	}
+	if len(incomingBlocks) > 0 {
+		foreign, err := q.CountForeignBlockIDs(ctx, CountForeignBlockIDsParams{CourseID: courseID, Column2: incomingBlocks})
+		if err != nil {
+			return documentParts{}, err
+		}
+		if foreign > 0 {
+			return documentParts{}, fmt.Errorf("%w: block id already belongs to another course", ErrInvalidInput)
 		}
 	}
 	currentPages, err := q.ListCoursePageIDs(ctx, courseID)

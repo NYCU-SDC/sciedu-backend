@@ -85,8 +85,7 @@ RETURNING revision;
 INSERT INTO pages (id, course_id, title, display_order, presentation, updated_at)
 VALUES ($1, $2, $3, $4, $5, now())
 ON CONFLICT (id) DO UPDATE
-SET course_id = EXCLUDED.course_id,
-    title = EXCLUDED.title,
+SET title = EXCLUDED.title,
     display_order = EXCLUDED.display_order,
     presentation = EXCLUDED.presentation,
     updated_at = now();
@@ -154,6 +153,17 @@ WHERE p.course_id = $1;
 -- How many of the given ids are already retired for this course (reuse guard).
 SELECT count(*) FROM course_retired_ids
 WHERE course_id = $1 AND retired_id = ANY($2::uuid[]);
+
+-- name: CountForeignPageIDs :one
+-- How many incoming page ids already belong to a different course (cross-course reuse guard).
+SELECT count(*) FROM pages
+WHERE course_id <> $1 AND id = ANY($2::uuid[]);
+
+-- name: CountForeignBlockIDs :one
+-- How many incoming block ids already live under a different course's page.
+SELECT count(*) FROM page_blocks b
+JOIN pages p ON p.id = b.page_id
+WHERE p.course_id <> $1 AND b.id = ANY($2::uuid[]);
 
 -- name: RecordRetiredIDs :exec
 -- Marks ids removed by a save as retired so they cannot be reused later.
