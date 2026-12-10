@@ -71,18 +71,24 @@ func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorD
 // applyPresetAvailability resolves a SELECTED preset's availability from the
 // catalog (AVAILABLE/REMOVED/UNKNOWN); it never changes the selection.
 func (s *Service) applyPresetAvailability(ctx context.Context, doc *EditorDocument) {
-	if doc.Preset.Selection != "SELECTED" || doc.Preset.PresetID == nil {
-		return
+	doc.Preset.Availability = s.presetAvailability(ctx, doc.Preset.Selection, doc.Preset.PresetID)
+}
+
+// presetAvailability looks the selected preset up in the catalog. It is resolved
+// outside the save/copy transaction so the external call never holds the tx open.
+func (s *Service) presetAvailability(ctx context.Context, selection string, presetID *string) *string {
+	if selection != "SELECTED" || presetID == nil {
+		return nil
 	}
 	availability := "UNKNOWN"
-	if available, err := s.catalog.Lookup(ctx, *doc.Preset.PresetID); err == nil {
+	if available, err := s.catalog.Lookup(ctx, *presetID); err == nil {
 		if available {
 			availability = "AVAILABLE"
 		} else {
 			availability = "REMOVED"
 		}
 	}
-	doc.Preset.Availability = &availability
+	return &availability
 }
 
 type SaveInput struct {
@@ -158,26 +164,23 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	if err != nil {
 		return SaveResult{}, err
 	}
+	availability := s.presetAvailability(ctx, doc.presetSelection, doc.presetID)
 
-	parts, err := s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, doc)
-	if err != nil {
-		return SaveResult{}, err
-	}
-
-	editorDoc, err := assembleDocument(parts)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	editorDoc.Warnings = append(editorDoc.Warnings, presetWarnings...)
-	s.applyPresetAvailability(ctx, &editorDoc)
-	body, err := json.Marshal(editorDoc)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	if err := s.store.CompleteIdempotencyRecord(ctx, recordID, http.StatusOK, body); err != nil {
-		return SaveResult{}, err
-	}
-	return SaveResult{Status: http.StatusOK, Body: body}, nil
+	return s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, recordID, doc, func(parts documentParts) (int32, []byte, error) {
+		editorDoc, err := assembleDocument(parts)
+		if err != nil {
+			return 0, nil, err
+		}
+		editorDoc.Warnings = append(editorDoc.Warnings, presetWarnings...)
+		if editorDoc.Preset.Selection == "SELECTED" && editorDoc.Preset.PresetID != nil {
+			editorDoc.Preset.Availability = availability
+		}
+		body, err := json.Marshal(editorDoc)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, body, nil
+	})
 }
 
 func fingerprintBody(body []byte) string {
@@ -234,30 +237,32 @@ func (s *Service) runCopy(ctx context.Context, in CopyInput, recordID uuid.UUID)
 		return SaveResult{}, err
 	}
 
+	// Resolve the inherited preset's availability outside the copy transaction.
+	source, err := s.store.CourseDocumentHeader(ctx, in.SourceID)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	availability := s.presetAvailability(ctx, source.PresetSelection, pgTextPtr(source.PresetID))
+
 	newCourseID := uuid.New()
-	parts, hadCorrectAnswers, err := s.store.CopyDocument(ctx, in.SourceID, newCourseID, in.Request)
-	if err != nil {
-		return SaveResult{}, err
-	}
-
-	doc, err := assembleDocument(parts)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	if hadCorrectAnswers {
-		doc.Warnings = append(doc.Warnings, warning{
-			Code:    "CORRECT_ANSWER_NOT_COPIED",
-			Message: "correct answers are not included in copied courses",
-		})
-	}
-	s.applyPresetAvailability(ctx, &doc)
-
-	body, err := json.Marshal(doc)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	if err := s.store.CompleteIdempotencyRecord(ctx, recordID, http.StatusCreated, body); err != nil {
-		return SaveResult{}, err
-	}
-	return SaveResult{Status: http.StatusCreated, Body: body}, nil
+	return s.store.CopyDocument(ctx, in.SourceID, newCourseID, recordID, in.Request, func(parts documentParts, hadCorrectAnswers bool) (int32, []byte, error) {
+		doc, err := assembleDocument(parts)
+		if err != nil {
+			return 0, nil, err
+		}
+		if hadCorrectAnswers {
+			doc.Warnings = append(doc.Warnings, warning{
+				Code:    "CORRECT_ANSWER_NOT_COPIED",
+				Message: "correct answers are not included in copied courses",
+			})
+		}
+		if doc.Preset.Selection == "SELECTED" && doc.Preset.PresetID != nil {
+			doc.Preset.Availability = availability
+		}
+		body, err := json.Marshal(doc)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusCreated, body, nil
+	})
 }

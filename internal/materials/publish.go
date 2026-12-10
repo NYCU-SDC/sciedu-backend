@@ -97,33 +97,26 @@ func (s *Service) runSetStatus(ctx context.Context, in SetStatusInput, recordID 
 		return validatePublish(parts)
 	}
 
-	header, warnings, err := s.store.SetStatus(ctx, in.CourseID, in.ExpectedRevision, target, validate)
-	if err != nil {
-		return SaveResult{}, err
-	}
-
-	result := courseWriteResult{
-		ID:        header.ID,
-		Code:      header.Code,
-		Title:     header.Title,
-		Status:    string(header.Status),
-		Revision:  header.Revision,
-		Warnings:  warnings,
-		CreatedAt: header.CreatedAt.Time,
-		UpdatedAt: header.UpdatedAt.Time,
-	}
-	if header.Description.Valid {
-		result.Description = &header.Description.String
-	}
-
-	body, err := json.Marshal(result)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	if err := s.store.CompleteIdempotencyRecord(ctx, recordID, http.StatusOK, body); err != nil {
-		return SaveResult{}, err
-	}
-	return SaveResult{Status: http.StatusOK, Body: body}, nil
+	return s.store.SetStatus(ctx, in.CourseID, in.ExpectedRevision, recordID, target, validate, func(header Course, warnings []warning) (int32, []byte, error) {
+		result := courseWriteResult{
+			ID:        header.ID,
+			Code:      header.Code,
+			Title:     header.Title,
+			Status:    string(header.Status),
+			Revision:  header.Revision,
+			Warnings:  warnings,
+			CreatedAt: header.CreatedAt.Time,
+			UpdatedAt: header.UpdatedAt.Time,
+		}
+		if header.Description.Valid {
+			result.Description = &header.Description.String
+		}
+		body, err := json.Marshal(result)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, body, nil
+	})
 }
 
 func validTargetStatus(s CourseStatus) bool {

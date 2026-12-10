@@ -12,3 +12,11 @@ func pgText(v *string) pgtype.Text {
 	}
 	return pgtype.Text{String: *v, Valid: true}
 }
+
+func pgTextPtr(v pgtype.Text) *string {
+	if !v.Valid {
+		return nil
+	}
+	s := v.String
+	return &s
+}

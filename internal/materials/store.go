@@ -102,7 +102,11 @@ func (s *Store) ClaimIdempotencyKey(ctx context.Context, params InsertIdempotenc
 }
 
 func (s *Store) CompleteIdempotencyRecord(ctx context.Context, id uuid.UUID, responseStatus int32, responseBody []byte) error {
-	_, err := s.queries.CompleteIdempotencyRecord(ctx, CompleteIdempotencyRecordParams{
+	return completeRecord(ctx, s.queries, id, responseStatus, responseBody)
+}
+
+func completeRecord(ctx context.Context, q *Queries, id uuid.UUID, responseStatus int32, responseBody []byte) error {
+	_, err := q.CompleteIdempotencyRecord(ctx, CompleteIdempotencyRecordParams{
 		ID:             id,
 		ResponseStatus: pgInt4(responseStatus),
 		ResponseBody:   responseBody,
@@ -118,21 +122,21 @@ func (s *Store) ReleaseIdempotencyKey(ctx context.Context, id uuid.UUID) error {
 // SaveDocument atomically replaces a course's pages, blocks, metadata,
 // presentation and preset under an optimistic revision lock, then re-reads the
 // committed snapshot.
-func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRevision int64, doc normalizedDoc) (documentParts, error) {
+func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRevision int64, recordID uuid.UUID, doc normalizedDoc, finalize func(documentParts) (int32, []byte, error)) (SaveResult, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 
 	// Defer display_order uniqueness so reorders don't trip mid-transaction.
 	if _, err := tx.Exec(ctx, "SET CONSTRAINTS ALL DEFERRED"); err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 
 	if err := verifyResources(ctx, q, doc); err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 
 	incomingSet := map[uuid.UUID]struct{}{}
@@ -152,10 +156,10 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	if len(incoming) > 0 {
 		reused, err := q.CountRetiredIDsInSet(ctx, CountRetiredIDsInSetParams{CourseID: courseID, Column2: incoming})
 		if err != nil {
-			return documentParts{}, err
+			return SaveResult{}, err
 		}
 		if reused > 0 {
-			return documentParts{}, fmt.Errorf("%w: reuse of a deleted page or block id", ErrInvalidInput)
+			return SaveResult{}, fmt.Errorf("%w: reuse of a deleted page or block id", ErrInvalidInput)
 		}
 	}
 
@@ -164,28 +168,28 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	if len(incomingPages) > 0 {
 		foreign, err := q.CountForeignPageIDs(ctx, CountForeignPageIDsParams{CourseID: courseID, Column2: incomingPages})
 		if err != nil {
-			return documentParts{}, err
+			return SaveResult{}, err
 		}
 		if foreign > 0 {
-			return documentParts{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
+			return SaveResult{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
 		}
 	}
 	if len(incomingBlocks) > 0 {
 		foreign, err := q.CountForeignBlockIDs(ctx, CountForeignBlockIDsParams{CourseID: courseID, Column2: incomingBlocks})
 		if err != nil {
-			return documentParts{}, err
+			return SaveResult{}, err
 		}
 		if foreign > 0 {
-			return documentParts{}, fmt.Errorf("%w: block id already belongs to another course", ErrInvalidInput)
+			return SaveResult{}, fmt.Errorf("%w: block id already belongs to another course", ErrInvalidInput)
 		}
 	}
 	currentPages, err := q.ListCoursePageIDs(ctx, courseID)
 	if err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 	currentBlocks, err := q.ListCourseBlockIDs(ctx, courseID)
 	if err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 
 	description := pgText(doc.description)
@@ -201,9 +205,9 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		PresetID:        presetID,
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return documentParts{}, ErrRevisionConflict
+			return SaveResult{}, ErrRevisionConflict
 		}
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 
 	pageIDs := make([]uuid.UUID, 0, len(doc.pages))
@@ -216,12 +220,12 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 			DisplayOrder: pg.displayOrder,
 			Presentation: pg.presentation,
 		}); err != nil {
-			return documentParts{}, err
+			return SaveResult{}, err
 		}
 		pageIDs = append(pageIDs, pg.id)
 	}
 	if err := q.DeleteDocumentPagesNotIn(ctx, DeleteDocumentPagesNotInParams{CourseID: courseID, Column2: pageIDs}); err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 
 	for _, pg := range doc.pages {
@@ -235,13 +239,13 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 				DisplayOrder: b.displayOrder,
 				Required:     b.required,
 			}); err != nil {
-				return documentParts{}, err
+				return SaveResult{}, err
 			}
 			blockIDs = append(blockIDs, b.id)
 		}
 	}
 	if err := q.DeleteDocumentBlocksNotIn(ctx, DeleteDocumentBlocksNotInParams{CourseID: courseID, Column2: blockIDs}); err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
 
 	// Retire ids that existed before this save but are absent from the new snapshot.
@@ -258,28 +262,37 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	}
 	if len(retired) > 0 {
 		if err := q.RecordRetiredIDs(ctx, RecordRetiredIDsParams{CourseID: courseID, Column2: retired}); err != nil {
-			return documentParts{}, err
+			return SaveResult{}, err
 		}
 	}
 
 	parts, err := readParts(ctx, q, courseID)
 	if err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
+	}
+	status, body, err := finalize(parts)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	// Completing the idempotency record in the same tx keeps the write and its
+	// replayable result atomic.
+	if err := completeRecord(ctx, q, recordID, status, body); err != nil {
+		return SaveResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return documentParts{}, err
+		return SaveResult{}, err
 	}
-	return parts, nil
+	return SaveResult{Status: int(status), Body: body}, nil
 }
 
 // CopyDocument copies a source snapshot into a new unlocked DRAFT: page/block/
 // node/question/option ids are regenerated and answer references remapped, while
 // immutable TEXT/MEDIA content is shared. It returns whether the source had
 // correct answers (not copied).
-func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUID, req copyRequest) (documentParts, bool, error) {
+func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID, recordID uuid.UUID, req copyRequest, finalize func(documentParts, bool) (int32, []byte, error)) (SaveResult, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
@@ -287,25 +300,25 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUI
 	header, err := q.GetCourseDocumentHeader(ctx, sourceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return documentParts{}, false, ErrNotFound
+			return SaveResult{}, ErrNotFound
 		}
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
 	if len(header.Presentation) == 0 {
 		// Legacy source; conversion is not implemented yet.
-		return documentParts{}, false, ErrUnsupportedVersion
+		return SaveResult{}, ErrUnsupportedVersion
 	}
 	if header.Revision != req.ExpectedSourceRevision {
-		return documentParts{}, false, ErrRevisionConflict
+		return SaveResult{}, ErrRevisionConflict
 	}
 
 	pages, err := q.ListPagesForDocument(ctx, sourceID)
 	if err != nil {
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
 	blocks, err := q.ListBlocksForDocument(ctx, sourceID)
 	if err != nil {
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
 
 	maps := idMaps{
@@ -325,7 +338,7 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUI
 
 	hadCorrectAnswers, err := s.copyQuestions(ctx, q, questionMap)
 	if err != nil {
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
 
 	if err := q.InsertCopiedCourse(ctx, InsertCopiedCourseParams{
@@ -339,15 +352,15 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUI
 	}); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolationCode {
-			return documentParts{}, false, ErrCodeConflict
+			return SaveResult{}, ErrCodeConflict
 		}
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
 
 	for _, pg := range pages {
 		remapped, err := remapPagePresentation(pg.Presentation, maps)
 		if err != nil {
-			return documentParts{}, false, err
+			return SaveResult{}, err
 		}
 		if err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
 			ID:           maps.page[pg.ID],
@@ -356,7 +369,7 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUI
 			DisplayOrder: pg.DisplayOrder,
 			Presentation: remapped,
 		}); err != nil {
-			return documentParts{}, false, err
+			return SaveResult{}, err
 		}
 	}
 
@@ -376,41 +389,48 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID uuid.UUI
 			DisplayOrder: b.DisplayOrder,
 			Required:     b.Required,
 		}); err != nil {
-			return documentParts{}, false, err
+			return SaveResult{}, err
 		}
 	}
 
 	parts, err := readParts(ctx, q, newCourseID)
 	if err != nil {
-		return documentParts{}, false, err
+		return SaveResult{}, err
+	}
+	status, body, err := finalize(parts, hadCorrectAnswers)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if err := completeRecord(ctx, q, recordID, status, body); err != nil {
+		return SaveResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return documentParts{}, false, err
+		return SaveResult{}, err
 	}
-	return parts, hadCorrectAnswers, nil
+	return SaveResult{Status: int(status), Body: body}, nil
 }
 
 // SetStatus runs validate against the in-transaction snapshot, then transitions
 // status under an optimistic revision lock so both commit together.
-func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevision int64, target CourseStatus, validate func(documentParts) ([]warning, error)) (Course, []warning, error) {
+func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevision int64, recordID uuid.UUID, target CourseStatus, validate func(documentParts) ([]warning, error), finalize func(Course, []warning) (int32, []byte, error)) (SaveResult, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return Course{}, nil, err
+		return SaveResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 
 	parts, err := readParts(ctx, q, courseID)
 	if err != nil {
-		return Course{}, nil, err
+		return SaveResult{}, err
 	}
 	if len(parts.header.Presentation) == 0 {
-		return Course{}, nil, ErrUnsupportedVersion
+		return SaveResult{}, ErrUnsupportedVersion
 	}
 
 	warnings, err := validate(parts)
 	if err != nil {
-		return Course{}, nil, err
+		return SaveResult{}, err
 	}
 
 	newRevision, err := q.SetCourseStatus(ctx, SetCourseStatusParams{
@@ -420,18 +440,25 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return Course{}, nil, ErrRevisionConflict
+			return SaveResult{}, ErrRevisionConflict
 		}
-		return Course{}, nil, err
+		return SaveResult{}, err
 	}
 
 	header := parts.header
 	header.Status = target
 	header.Revision = newRevision
-	if err := tx.Commit(ctx); err != nil {
-		return Course{}, nil, err
+	status, body, err := finalize(header, warnings)
+	if err != nil {
+		return SaveResult{}, err
 	}
-	return header, warnings, nil
+	if err := completeRecord(ctx, q, recordID, status, body); err != nil {
+		return SaveResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return SaveResult{}, err
+	}
+	return SaveResult{Status: int(status), Body: body}, nil
 }
 
 // NativeV2Presentation reports whether a course has a persisted v2 presentation (vs legacy).
