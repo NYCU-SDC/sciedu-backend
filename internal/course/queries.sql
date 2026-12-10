@@ -74,3 +74,11 @@ SET status = sqlc.arg('status'),
     updated_at = now()
 WHERE id = sqlc.arg('id')
 RETURNING id, code, title, description, status, created_at, updated_at;
+
+-- name: CourseHasPresentation :one
+-- True when the course is a native v2 document (metadata edits go through the editor).
+SELECT (presentation IS NOT NULL)::boolean AS has_presentation FROM courses WHERE id = $1;
+
+-- name: BumpCourseRevision :exec
+-- Advances a course's revision so v2 readers observe a legacy metadata change.
+UPDATE courses SET revision = revision + 1, updated_at = now() WHERE id = $1;

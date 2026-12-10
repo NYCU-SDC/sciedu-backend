@@ -14,6 +14,7 @@ import (
 	"sciedu-backend/internal/cors"
 	"sciedu-backend/internal/course"
 	"sciedu-backend/internal/experiment"
+	"sciedu-backend/internal/materials"
 	"sciedu-backend/internal/page"
 	"sciedu-backend/internal/pagevisit"
 	"sciedu-backend/internal/progress"
@@ -114,9 +115,12 @@ func main() {
 	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger)
 	experimentHandler := experiment.NewHandler(experimentService, logger)
 
+	materialsStore := materials.NewStore(pool)
+	materialsService := materials.NewService(materialsStore, logger)
+
 	courseStore := course.NewStore(pool)
 	courseService := course.NewService(courseStore, authStore, courseStore, logger)
-	courseHandler := course.NewHandler(courseService, logger)
+	courseHandler := course.NewHandler(courseService, materialsService, logger)
 
 	pageStore := page.NewStore(pool)
 	blockService := page.NewBlockService(pageStore, pageStore, contentService, questionService, logger)
@@ -129,6 +133,8 @@ func main() {
 	progressStore := progress.NewStore(pool)
 	progressService := progress.NewService(progressStore, experimentStore, &progressCourseAccess{courseStore}, nil, logger)
 	progressHandler := progress.NewHandler(progressService, logger)
+
+	materialsHandler := materials.NewHandler(materialsService, logger)
 
 	// Health check route
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +155,7 @@ func main() {
 	pageHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	pageVisitHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	progressHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
+	materialsHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 
 	logger.Info("Start listening on port: 8080")
 
