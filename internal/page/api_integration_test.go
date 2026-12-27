@@ -428,9 +428,11 @@ func TestAPIDeleteReferencedContentReturnsConflict(t *testing.T) {
 	logger := zap.NewNop()
 	contentHandler := content.NewHandler(content.NewService(content.New(pool), logger), logger)
 	contentMux := http.NewServeMux()
-	contentHandler.RegisterRoutes(contentMux, nil)
+	authorizer := auth.NewAuthorizer(integrationRoleQuerier{roles: []auth.Role{auth.ADMIN}}, nil)
+	contentHandler.RegisterRoutes(contentMux, nil, authorizer)
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/content/"+contentID.String(), nil)
+	req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
 	rec := httptest.NewRecorder()
 	contentMux.ServeHTTP(rec, req)
 
@@ -459,9 +461,11 @@ func TestAPIDeleteReferencedQuestionReturnsConflict(t *testing.T) {
 	questionService := question.NewQuestionService(questionStore, question.NewOptionService(questionStore, logger), logger)
 	answerService := question.NewAnswerService(questionStore, questionService, logger)
 	questionMux := http.NewServeMux()
-	question.NewHandler(questionService, answerService, logger).RegisterRoutes(questionMux, nil, nil)
+	authorizer := auth.NewAuthorizer(integrationRoleQuerier{roles: []auth.Role{auth.ADMIN}}, nil)
+	question.NewHandler(questionService, answerService, nil, logger).RegisterRoutes(questionMux, nil, authorizer)
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/questions/"+questionID.String(), nil)
+	req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
 	rec := httptest.NewRecorder()
 	questionMux.ServeHTTP(rec, req)
 

@@ -11,9 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/resourcecreate"
+
+	middlewareutil "github.com/NYCU-SDC/summer/pkg/middleware"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
@@ -41,6 +46,11 @@ func (f *fakeHandlerService) GetMediaContent(ctx context.Context, id uuid.UUID) 
 		return f.getMediaContentFn(ctx, id)
 	}
 	return Content{}, nil
+}
+
+func (f *fakeHandlerService) MediaDownload(ctx context.Context, id uuid.UUID) (mediaDownload, error) {
+	item, err := f.GetMediaContent(ctx, id)
+	return mediaDownload{path: item.Content}, err
 }
 
 func (f *fakeHandlerService) ListTextContents(ctx context.Context, page, pageSize int32) (TextPage, error) {
@@ -86,9 +96,54 @@ func (f *fakeHandlerService) DeleteContent(ctx context.Context, id uuid.UUID) er
 }
 
 func newContentTestMux(svc *fakeHandlerService) *http.ServeMux {
+	return newContentRoleMux(svc, uuid.New(), []auth.Role{auth.ADMIN})
+}
+
+type contentRoleQuerier []auth.Role
+
+func (roles contentRoleQuerier) ActiveUserRoles(context.Context, uuid.UUID) ([]auth.Role, error) {
+	return roles, nil
+}
+
+func newContentRoleMux(svc *fakeHandlerService, actor uuid.UUID, roles []auth.Role) *http.ServeMux {
 	h := NewHandler(svc, zap.NewNop())
+	h.reads = svc
+	h.createMedia = func(ctx context.Context, _ resourcecreate.Scope, load mediaInput) (resourcecreate.Response, error) {
+		dir, err := os.MkdirTemp("", "media-handler-test-")
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		defer os.RemoveAll(dir)
+		upload, _, err := load(dir, func() error { return nil })
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		if upload.spool != nil {
+			defer upload.spool.Close()
+		}
+		item, err := svc.CreateMediaContent(ctx, upload)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		return resourcecreate.Created(toContentResponse(item))
+	}
+	h.createText = func(ctx context.Context, _ resourcecreate.Scope, text string) (resourcecreate.Response, error) {
+		item, err := svc.CreateTextContent(ctx, text)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		return resourcecreate.Created(toContentResponse(item))
+	}
 	mux := http.NewServeMux()
-	h.RegisterRoutes(mux, nil)
+	set := middlewareutil.NewSet(func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if actor != uuid.Nil {
+				r = r.WithContext(auth.ContextWithUserID(r.Context(), actor))
+			}
+			next(w, r)
+		}
+	})
+	h.RegisterRoutes(mux, set, auth.NewAuthorizer(contentRoleQuerier(roles), nil))
 	return mux
 }
 
@@ -104,6 +159,12 @@ func TestCreateText(t *testing.T) {
 		{
 			name:       "invalid payload",
 			body:       `{}`,
+			service:    &fakeHandlerService{},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "malformed JSON",
+			body:       `{"content":`,
 			service:    &fakeHandlerService{},
 			wantStatus: http.StatusBadRequest,
 		},
@@ -134,6 +195,7 @@ func TestCreateText(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/api/content/text", strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", uuid.NewString())
 
 			newContentTestMux(tt.service).ServeHTTP(rec, req)
 
@@ -142,6 +204,38 @@ func TestCreateText(t *testing.T) {
 			}
 			if tt.assertBody != nil {
 				tt.assertBody(t, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestTextCreationRequiresAuthorizationAndKey(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		role auth.Role
+		key  string
+		want int
+	}{
+		{"student before key validation", auth.STUDENT, "", http.StatusForbidden},
+		{"student with valid key", auth.STUDENT, uuid.NewString(), http.StatusForbidden},
+		{"missing key", auth.ADMIN, "", http.StatusBadRequest},
+		{"malformed key", auth.EXPERIMENTER, "bad", http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := newContentRoleMux(&fakeHandlerService{
+				createTextContentFn: func(context.Context, string) (Content, error) {
+					t.Fatal("unauthorized or invalid request reached creation")
+					return Content{}, nil
+				},
+			}, uuid.New(), []auth.Role{tt.role})
+			req := httptest.NewRequest(http.MethodPost, "/api/content/text", strings.NewReader(`{"content":"hello"}`))
+			if tt.key != "" {
+				req.Header.Set("Idempotency-Key", tt.key)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tt.want || rec.Header().Get("Content-Type") != "application/problem+json" {
+				t.Fatalf("got %d %s, want %d problem response", rec.Code, rec.Body.String(), tt.want)
 			}
 		})
 	}
@@ -215,6 +309,173 @@ func TestListText(t *testing.T) {
 	}
 }
 
+func TestListTextPagination(t *testing.T) {
+	for _, tt := range []struct {
+		query      string
+		page, size int32
+	}{
+		{"", 1, 20},
+		{"?page=2", 2, 20},
+		{"?pageSize=1", 1, 1},
+		{"?page=2147483647&pageSize=100", 2147483647, 100},
+		{"?page=", 0, 0},
+		{"?page=0", 0, 0},
+		{"?page=-1", 0, 0},
+		{"?page=2147483648", 0, 0},
+		{"?page=%xx", 0, 0},
+		{"?pageSize=", 0, 0},
+		{"?pageSize=0", 0, 0},
+		{"?pageSize=-1", 0, 0},
+		{"?pageSize=101", 0, 0},
+		{"?pageSize=2147483648", 0, 0},
+		{"?pageSize=1.5", 0, 0},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			called := false
+			svc := &fakeHandlerService{listTextContentsFn: func(_ context.Context, page, size int32) (TextPage, error) {
+				called = true
+				if page != tt.page || size != tt.size {
+					t.Fatalf("got page=%d size=%d, want page=%d size=%d", page, size, tt.page, tt.size)
+				}
+				return TextPage{CurrentPage: page, PageSize: size}, nil
+			}}
+			rec := httptest.NewRecorder()
+			newContentTestMux(svc).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/content/text"+tt.query, nil))
+			want := http.StatusOK
+			if tt.page == 0 {
+				want = http.StatusBadRequest
+			}
+			if rec.Code != want || called != (want == http.StatusOK) {
+				t.Fatalf("got status=%d called=%t, want status=%d", rec.Code, called, want)
+			}
+		})
+	}
+}
+
+func TestBatchTextInputValidation(t *testing.T) {
+	ids := make([]uuid.UUID, 101)
+	for i := range ids {
+		ids[i] = uuid.New()
+	}
+	for _, tt := range []struct {
+		name string
+		ids  any
+		want []uuid.UUID
+	}{
+		{"empty", ids[:0], nil},
+		{"invalid UUID", []string{ids[0].String(), "not-a-uuid"}, nil},
+		{"one ID", ids[:1], ids[:1]},
+		{"one hundred IDs", ids[:100], ids[:100]},
+		{"too many IDs", ids, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			svc := &fakeHandlerService{batchGetTextFn: func(_ context.Context, ids []uuid.UUID) ([]Content, error) {
+				called = true
+				if !slices.Equal(tt.want, ids) {
+					t.Fatalf("batch received unexpected IDs: %v", ids)
+				}
+				return nil, nil
+			}}
+			body, err := json.Marshal(map[string]any{"ids": tt.ids})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/content/text/batch", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			newContentTestMux(svc).ServeHTTP(rec, req)
+			status := http.StatusOK
+			if tt.want == nil {
+				status = http.StatusBadRequest
+				if got := rec.Header().Get("Content-Type"); got != "application/problem+json" {
+					t.Fatalf("expected ProblemDetail, got %q", got)
+				}
+			}
+			if rec.Code != status || called != (tt.want != nil) {
+				t.Fatalf("got status=%d called=%t body=%s; want status=%d", rec.Code, called, rec.Body.String(), status)
+			}
+		})
+	}
+}
+
+func TestContentJSONBodyLimits(t *testing.T) {
+	for _, tt := range []struct {
+		path  string
+		limit int64
+	}{
+		{"/api/content/text", maxTextJSONBytes},
+		{"/api/content/text/batch", maxTextBatchJSONBytes},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			svc := &fakeHandlerService{
+				createTextContentFn: func(context.Context, string) (Content, error) {
+					t.Fatal("oversized request reached creation")
+					return Content{}, nil
+				},
+				batchGetTextFn: func(context.Context, []uuid.UUID) ([]Content, error) {
+					t.Fatal("oversized request reached batch lookup")
+					return nil, nil
+				},
+			}
+			req := httptest.NewRequest(http.MethodPost, tt.path, io.LimitReader(zeroImageReader{}, tt.limit+1024))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", uuid.NewString())
+			rec := httptest.NewRecorder()
+			newContentRoleMux(svc, uuid.New(), []auth.Role{auth.ADMIN}).ServeHTTP(rec, req)
+			if req.ContentLength != -1 || rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "request body too large") {
+				t.Fatalf("unexpected streaming response: length=%d code=%d body=%s", req.ContentLength, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestContentManagementRouteRoles(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		actor uuid.UUID
+		roles []auth.Role
+		want  int
+	}{
+		{"unauthenticated", uuid.Nil, nil, http.StatusUnauthorized},
+		{"student", uuid.New(), []auth.Role{auth.STUDENT}, http.StatusForbidden},
+		{"admin", uuid.New(), []auth.Role{auth.ADMIN}, http.StatusBadRequest},
+		{"experimenter", uuid.New(), []auth.Role{auth.EXPERIMENTER}, http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := newContentRoleMux(&fakeHandlerService{}, tt.actor, tt.roles)
+			for _, route := range []struct{ method, path string }{
+				{http.MethodPost, "/api/content/text"},
+				{http.MethodPost, "/api/content/media"},
+				{http.MethodDelete, "/api/content/invalid-id"},
+			} {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(route.method, route.path, strings.NewReader("{}"))
+				req.Header.Set("Content-Type", "application/json")
+				mux.ServeHTTP(rec, req)
+				if rec.Code != tt.want {
+					t.Errorf("%s %s returned %d, want %d", route.method, route.path, rec.Code, tt.want)
+				}
+			}
+		})
+	}
+
+	mux := newContentRoleMux(&fakeHandlerService{}, uuid.New(), []auth.Role{auth.STUDENT})
+	for _, route := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/content/text", ""},
+		{http.MethodGet, "/api/content/text/" + uuid.NewString(), ""},
+		{http.MethodPost, "/api/content/text/batch", `{"ids":["` + uuid.NewString() + `"]}`},
+	} {
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("student %s %s returned %d", route.method, route.path, rec.Code)
+		}
+	}
+}
+
 func TestDelete(t *testing.T) {
 	id := uuid.New()
 	mediaFile := filepath.Join(t.TempDir(), "to-delete.bin")
@@ -281,18 +542,21 @@ func TestDelete(t *testing.T) {
 			},
 		},
 		{
-			name: "success media deletes file",
+			name: "unverified media deletion retains file",
 			path: "/api/content/" + id.String(),
 			service: &fakeHandlerService{
 				getContentFn: func(context.Context, uuid.UUID) (Content, error) {
 					return Content{ID: id, Type: "MEDIA", Content: mediaFile}, nil
 				},
+				deleteContentFn: func(context.Context, uuid.UUID) error {
+					return errContentDeletionUnverified
+				},
 			},
-			wantStatus: http.StatusNoContent,
+			wantStatus: http.StatusConflict,
 			assert: func(t *testing.T) {
 				t.Helper()
-				if _, err := os.Stat(mediaFile); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("expected media file deleted, stat err=%v", err)
+				if _, err := os.Stat(mediaFile); err != nil {
+					t.Fatalf("expected media file retained, stat err=%v", err)
 				}
 			},
 		},
@@ -419,7 +683,9 @@ func TestCreateMedia(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			newContentTestMux(tt.service).ServeHTTP(rec, tt.buildReq(t))
+			req := tt.buildReq(t)
+			req.Header.Set("Idempotency-Key", uuid.NewString())
+			newContentTestMux(tt.service).ServeHTTP(rec, req)
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("status mismatch: want %d got %d body=%s", tt.wantStatus, rec.Code, rec.Body.String())
 			}

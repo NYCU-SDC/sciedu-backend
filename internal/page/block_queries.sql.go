@@ -81,9 +81,12 @@ func (q *Queries) CreateQuestionBlock(ctx context.Context, arg CreateQuestionBlo
 }
 
 const deleteBlock = `-- name: DeleteBlock :execrows
+WITH locked_page AS MATERIALIZED (
+    SELECT p.id AS locked_page_id FROM pages p WHERE p.id = $2 FOR UPDATE
+)
 DELETE FROM page_blocks
-WHERE id = $1
-  AND page_id = $2
+WHERE page_blocks.id = $1
+  AND page_blocks.page_id IN (SELECT locked_page_id FROM locked_page)
 `
 
 type DeleteBlockParams struct {
@@ -220,13 +223,18 @@ func (q *Queries) SetBlockOrders(ctx context.Context, arg SetBlockOrdersParams) 
 }
 
 const updateContentBlock = `-- name: UpdateContentBlock :one
+WITH locked_page AS MATERIALIZED (
+    SELECT p.id AS locked_page_id FROM pages p
+    JOIN page_blocks b ON b.page_id = p.id
+    WHERE b.id = $1 FOR UPDATE OF p
+)
 UPDATE page_blocks
 SET content_id = $2,
     question_id = NULL,
     display_order = $3,
     required = $4,
     updated_at = NOW()
-WHERE id = $1
+WHERE page_blocks.id = $1 AND page_blocks.page_id IN (SELECT locked_page_id FROM locked_page)
 RETURNING id, page_id, content_id, question_id, display_order, required, created_at, updated_at
 `
 
@@ -259,13 +267,18 @@ func (q *Queries) UpdateContentBlock(ctx context.Context, arg UpdateContentBlock
 }
 
 const updateQuestionBlock = `-- name: UpdateQuestionBlock :one
+WITH locked_page AS MATERIALIZED (
+    SELECT p.id AS locked_page_id FROM pages p
+    JOIN page_blocks b ON b.page_id = p.id
+    WHERE b.id = $1 FOR UPDATE OF p
+)
 UPDATE page_blocks
 SET question_id = $2,
     content_id = NULL,
     display_order = $3,
     required = $4,
     updated_at = NOW()
-WHERE id = $1
+WHERE page_blocks.id = $1 AND page_blocks.page_id IN (SELECT locked_page_id FROM locked_page)
 RETURNING id, page_id, content_id, question_id, display_order, required, created_at, updated_at
 `
 

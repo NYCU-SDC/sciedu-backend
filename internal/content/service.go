@@ -9,18 +9,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"sciedu-backend/internal/resourcecreate"
 
 	databaseutil "github.com/NYCU-SDC/summer/pkg/database"
+	handlerutil "github.com/NYCU-SDC/summer/pkg/handler"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"go.uber.org/zap"
 )
 
 const defaultMediaDir = "contents"
 
-// pgErrRestrictViolation is Postgres' SQLSTATE for an ON DELETE RESTRICT violation.
-// It is distinct from 23503 (foreign_key_violation), which NO ACTION raises.
-const pgErrRestrictViolation = "23001"
 const (
 	defaultPage     int32 = 1
 	defaultPageSize int32 = 20
@@ -40,12 +42,13 @@ type Querier interface {
 	CountTextContents(ctx context.Context) (int64, error)
 	BatchGetTextContents(ctx context.Context, ids []uuid.UUID) ([]Content, error)
 	BatchGetContents(ctx context.Context, ids []uuid.UUID) ([]Content, error)
-	DeleteContent(ctx context.Context, id uuid.UUID) error
+	CheckContentDeletion(ctx context.Context, id uuid.UUID) (string, error)
 }
 
 type Service struct {
-	logger  *zap.Logger
-	querier Querier
+	lifecycle *ResourceLifecycle
+	logger    *zap.Logger
+	querier   Querier
 }
 
 type TextPage struct {
@@ -58,6 +61,7 @@ type TextPage struct {
 }
 
 type MediaUploadRequest struct {
+	spool    *os.File
 	Content  io.Reader
 	Filename string
 	Dir      string
@@ -89,87 +93,39 @@ func (s *Service) CreateTextContent(ctx context.Context, content string) (Conten
 	return item, nil
 }
 
+func (s *Service) createOwnedText(ctx context.Context, runner *resourcecreate.Runner, scope resourcecreate.Scope, text string) (resourcecreate.Response, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return resourcecreate.Response{}, fmt.Errorf("%w: %w", errInvalidContentPayload, errEmptyTextContent)
+	}
+	return runner.Run(ctx, scope, text, func(tx pgx.Tx) (resourcecreate.Response, error) {
+		item, err := New(tx).CreateOwnedTextContent(ctx, CreateOwnedTextContentParams{
+			Content: text, CreatorID: pgtype.UUID{Bytes: scope.Actor, Valid: true},
+		})
+		if err != nil {
+			return resourcecreate.Response{}, databaseutil.WrapDBError(err, s.logger, "create text content")
+		}
+		return resourcecreate.Created(contentResponse{ID: item.ID, Type: enumToString(item.Type), Content: item.Content})
+	})
+}
+
 func (s *Service) CreateMediaContent(ctx context.Context, upload MediaUploadRequest) (Content, error) {
-	if upload.Content == nil {
-		return Content{}, errEmptyMediaContent
-	}
-	dir := upload.Dir
-	if dir == "" {
-		dir = defaultMediaDir
-	}
-	maxBytes := upload.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxMediaUploadBytes
-	}
-
-	ext := sanitizeExt(filepath.Ext(upload.Filename))
-	mediaRoot := dir
-	if !filepath.IsAbs(dir) {
-		mediaRoot = filepath.Join(".", dir)
-	}
-	// Ensure the storage directory exists before creating a temp file.
-	if err := os.MkdirAll(mediaRoot, 0o755); err != nil {
-		return Content{}, fmt.Errorf("create media directory: %w", err)
-	}
-
-	// Write to a temp file first to avoid exposing partial writes.
-	tmpFile, err := os.CreateTemp(mediaRoot, "upload-*"+ext)
+	staged, err := stageMedia(upload)
 	if err != nil {
-		return Content{}, fmt.Errorf("create temp media file: %w", err)
+		return Content{}, err
 	}
-
-	tmpPath := tmpFile.Name()
-
-	written, err := io.Copy(tmpFile, io.LimitReader(upload.Content, maxBytes+1))
+	defer s.removeUploadFile(staged.tempPath)
+	if err := staged.publish(); err != nil {
+		if staged.published {
+			s.removeUploadFile(staged.finalPath)
+		}
+		return Content{}, err
+	}
+	item, err := s.querier.CreateMediaContent(ctx, toStoredPath(staged.finalPath))
 	if err != nil {
-		if cerr := tmpFile.Close(); cerr != nil {
-			s.logger.Warn("failed to close temp media file after write error", zap.String("path", tmpPath), zap.Error(cerr))
-		}
-		_ = os.Remove(tmpPath)
-		return Content{}, fmt.Errorf("write media file: %w", err)
-	}
-	if written == 0 {
-		if cerr := tmpFile.Close(); cerr != nil {
-			s.logger.Warn("failed to close temp media file after empty upload", zap.String("path", tmpPath), zap.Error(cerr))
-		}
-		_ = os.Remove(tmpPath)
-		return Content{}, errEmptyMediaContent
-	}
-	if written > maxBytes {
-		if cerr := tmpFile.Close(); cerr != nil {
-			s.logger.Warn("failed to close temp media file after oversized upload", zap.String("path", tmpPath), zap.Error(cerr))
-		}
-		_ = os.Remove(tmpPath)
-		return Content{}, fmt.Errorf("%w: maximum upload size is %d bytes", errMediaContentTooLarge, maxBytes)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		if cerr := tmpFile.Close(); cerr != nil {
-			s.logger.Warn("failed to close temp media file after sync error", zap.String("path", tmpPath), zap.Error(cerr))
-		}
-		_ = os.Remove(tmpPath)
-		return Content{}, fmt.Errorf("sync media file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return Content{}, fmt.Errorf("close media file: %w", err)
-	}
-
-	// Atomically move the temp file into its final name.
-	finalName := uuid.NewString() + ext
-	finalPath := filepath.Join(mediaRoot, finalName)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return Content{}, fmt.Errorf("persist media file: %w", err)
-	}
-
-	storedPath := toStoredPath(finalPath)
-	// Persist only the stored path in DB; rollback file if DB insert fails.
-	item, err := s.querier.CreateMediaContent(ctx, storedPath)
-	if err != nil {
-		_ = os.Remove(finalPath)
+		s.removeUploadFile(staged.finalPath)
 		return Content{}, databaseutil.WrapDBError(err, s.logger, "create media content")
 	}
-
 	return item, nil
 }
 
@@ -225,26 +181,39 @@ func (s *Service) BatchGetContents(ctx context.Context, ids []uuid.UUID) ([]Cont
 }
 
 func (s *Service) ListTextContents(ctx context.Context, page, pageSize int32) (TextPage, error) {
-	page, pageSize = normalizePagination(page, pageSize)
+	return listTextPage(ctx, page, pageSize, s.logger, s.querier.CountTextContents, s.querier.ListTextContents)
+}
 
-	totalItems, err := s.querier.CountTextContents(ctx)
+func listTextPage(ctx context.Context, page, pageSize int32, logger *zap.Logger,
+	count func(context.Context) (int64, error), list func(context.Context, ListTextContentsParams) ([]Content, error),
+) (TextPage, error) {
+	offset, err := textPageOffset(page, pageSize)
 	if err != nil {
-		return TextPage{}, databaseutil.WrapDBError(err, s.logger, "count text contents")
+		return TextPage{}, err
 	}
 
-	offset := (page - 1) * pageSize
-	items, err := s.querier.ListTextContents(ctx, ListTextContentsParams{
-		Limit:  pageSize,
-		Offset: offset,
-	})
+	totalItems, err := count(ctx)
 	if err != nil {
-		return TextPage{}, databaseutil.WrapDBError(err, s.logger, "list text contents")
+		return TextPage{}, databaseutil.WrapDBError(err, logger, "count text contents")
 	}
 
-	totalPages := int32(0)
-	if totalItems > 0 {
-		totalPages = int32(math.Ceil(float64(totalItems) / float64(pageSize)))
+	if totalItems < 0 || totalItems > math.MaxInt32 {
+		return TextPage{}, fmt.Errorf("text content count exceeds the pagination response range: %d", totalItems)
 	}
+
+	var items []Content
+	// The query accepts an int32 offset. Larger valid offsets are necessarily
+	// past the end of any collection whose count fits the response schema.
+	if offset <= math.MaxInt32 {
+		items, err = list(ctx, ListTextContentsParams{
+			Limit:  pageSize,
+			Offset: int32(offset),
+		})
+		if err != nil {
+			return TextPage{}, databaseutil.WrapDBError(err, logger, "list text contents")
+		}
+	}
+	totalPages := int32((totalItems + int64(pageSize) - 1) / int64(pageSize))
 
 	return TextPage{
 		Items:       items,
@@ -257,31 +226,35 @@ func (s *Service) ListTextContents(ctx context.Context, page, pageSize int32) (T
 }
 
 func (s *Service) DeleteContent(ctx context.Context, id uuid.UUID) error {
-	err := s.querier.DeleteContent(ctx, id)
-	// A content still referenced by a page block is protected by ON DELETE RESTRICT,
-	// which Postgres reports as 23001 -- not the 23503 that summer knows about. This
-	// has to be caught before WrapDBError buries it in an InternalServerError, which
-	// has no Unwrap for errors.As to see through.
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == pgErrRestrictViolation {
-		return errContentReferenced
+	outcome, err := s.querier.CheckContentDeletion(ctx, id)
+	if err == nil && outcome == "unverified" && s.lifecycle != nil {
+		outcome, err = s.lifecycle.retireText(ctx, id, time.Now())
 	}
-
-	return databaseutil.WrapDBErrorWithKeyValue(err, "contents", "id", id.String(),
-		s.logger, "delete content")
+	if err != nil {
+		return databaseutil.WrapDBErrorWithKeyValue(err, "contents", "id", id.String(), s.logger, "check content deletion")
+	}
+	switch outcome {
+	case "retired":
+		return nil
+	case "missing":
+		return handlerutil.NewNotFoundError("contents", "id", id.String(), "content not found")
+	case "referenced":
+		return errContentReferenced
+	case "unverified":
+		return errContentDeletionUnverified
+	default:
+		return fmt.Errorf("unknown content orphan candidate result %q", outcome)
+	}
 }
 
-func normalizePagination(page, pageSize int32) (int32, int32) {
+func textPageOffset(page, pageSize int32) (int64, error) {
 	if page < 1 {
-		page = defaultPage
+		return 0, fmt.Errorf("%w: page must be at least 1", errInvalidContentPayload)
 	}
-	if pageSize < 1 {
-		pageSize = defaultPageSize
+	if pageSize < 1 || pageSize > maxPageSize {
+		return 0, fmt.Errorf("%w: pageSize must be between 1 and %d", errInvalidContentPayload, maxPageSize)
 	}
-	if pageSize > maxPageSize {
-		pageSize = maxPageSize
-	}
-	return page, pageSize
+	return (int64(page) - 1) * int64(pageSize), nil
 }
 
 func sanitizeExt(ext string) string {
@@ -299,7 +272,7 @@ func sanitizeExt(ext string) string {
 }
 
 func toStoredPath(path string) string {
-	slashPath := filepath.ToSlash(path)
+	slashPath := filepath.ToSlash(filepath.Clean(path))
 	if filepath.IsAbs(path) {
 		return slashPath
 	}

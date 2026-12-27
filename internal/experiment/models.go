@@ -172,9 +172,11 @@ type Chat struct {
 }
 
 type Content struct {
-	ID      uuid.UUID
-	Type    string
-	Content string
+	ID           uuid.UUID
+	Type         string
+	Content      string
+	CreatorID    pgtype.UUID
+	LegacyShared bool
 }
 
 type CorrectAnswer struct {
@@ -220,6 +222,15 @@ type ExperimentParticipant struct {
 	ExperimentID uuid.UUID
 	UserID       uuid.UUID
 	AssignedAt   pgtype.Timestamptz
+}
+
+type MaterialImage struct {
+	ContentID uuid.UUID
+	MimeType  string
+	SizeBytes int64
+	Width     int32
+	Height    int32
+	Sha256    string
 }
 
 type Message struct {
@@ -287,13 +298,14 @@ type PageBlock struct {
 }
 
 type PageProgress struct {
-	StudentID   uuid.UUID
-	PageID      uuid.UUID
-	CourseID    uuid.UUID
-	ReachedAt   pgtype.Timestamptz
-	CompletedAt pgtype.Timestamptz
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	StudentID    uuid.UUID
+	ExperimentID uuid.UUID
+	PageID       uuid.UUID
+	CourseID     uuid.UUID
+	ReachedAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
 }
 
 type PageVisit struct {
@@ -340,6 +352,17 @@ type RefreshTokenFamily struct {
 	IpAddress       *netip.Addr
 	UserAgent       pgtype.Text
 	CreatedAt       pgtype.Timestamptz
+}
+
+type ResourceCreationReplay struct {
+	ActorID        uuid.UUID
+	Method         string
+	ResourcePath   string
+	IdempotencyKey uuid.UUID
+	RequestHash    []byte
+	ResponseStatus int32
+	ResponseBody   []byte
+	ExpiresAt      pgtype.Timestamptz
 }
 
 type User struct {

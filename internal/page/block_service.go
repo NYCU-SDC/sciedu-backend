@@ -78,11 +78,17 @@ type Block struct {
 }
 
 type BlockService struct {
-	logger    *zap.Logger
-	querier   BlockStore
-	pages     PageLookup
-	contents  ContentLookup
-	questions QuestionLookup
+	checkContentReference func(context.Context, uuid.UUID, string) error
+	logger                *zap.Logger
+	querier               BlockStore
+	pages                 PageLookup
+	contents              ContentLookup
+	questions             QuestionLookup
+}
+
+func (s *BlockService) WithContentReferenceAccess(check func(context.Context, uuid.UUID, string) error) *BlockService {
+	s.checkContentReference = check
+	return s
 }
 
 func NewBlockService(querier BlockStore, pages PageLookup, contents ContentLookup, questions QuestionLookup, logger *zap.Logger) *BlockService {
@@ -259,6 +265,13 @@ func (s *BlockService) Reorder(ctx context.Context, pageID uuid.UUID, blockIDs [
 func (s *BlockService) validateResource(ctx context.Context, blockType string, resourceID uuid.UUID) error {
 	switch blockType {
 	case BlockTypeText, BlockTypeMedia:
+		if s.checkContentReference != nil {
+			err := s.checkContentReference(ctx, resourceID, blockType)
+			if isNotFound(err) {
+				return fmt.Errorf("%w: resourceId %s is not available for this block", errInvalidBlockPayload, resourceID)
+			}
+			return err
+		}
 		item, err := s.contents.GetContent(ctx, resourceID)
 		if err != nil {
 			if isNotFound(err) {

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"sciedu-backend/internal/auth"
 	"sciedu-backend/internal/chat"
@@ -18,6 +19,7 @@ import (
 	"sciedu-backend/internal/pagevisit"
 	"sciedu-backend/internal/progress"
 	"sciedu-backend/internal/question"
+	"sciedu-backend/internal/resourcecreate"
 	"sciedu-backend/internal/user"
 
 	databaseutil "github.com/NYCU-SDC/summer/pkg/database"
@@ -54,24 +56,47 @@ func main() {
 	}
 	defer pool.Close()
 
+	// Slow uploads hold a connection while reading a request body. Keep them
+	// on a bounded pool so they cannot occupy the application's query pool.
+	mediaPoolConfig := pool.Config()
+	mediaPoolConfig.MinConns = 0
+	mediaPoolConfig.MinIdleConns = 0
+	mediaPoolConfig.MaxConns = min(mediaPoolConfig.MaxConns, 4)
+	mediaPool, err := pgxpool.NewWithConfig(context.Background(), mediaPoolConfig)
+	if err != nil {
+		logger.Fatal("Failed to initialize media database pool", zap.Error(err))
+	}
+	defer mediaPool.Close()
+
 	if err = pool.Ping(context.Background()); err != nil {
 		logger.Fatal("Failed to connect to database", zap.Error(err))
 	}
+	mediaPingCtx, cancelMediaPing := context.WithTimeout(context.Background(), 5*time.Second)
+	err = mediaPool.Ping(mediaPingCtx)
+	cancelMediaPing()
+	if err != nil {
+		logger.Fatal("Failed to connect to upload database pool", zap.Error(err))
+	}
 
 	questionStore := question.NewStore(pool)
+	creationRunner := resourcecreate.NewRunner(pool)
 	optionService := question.NewOptionService(questionStore, logger)
 	questionService := question.NewQuestionService(questionStore, optionService, logger)
 	answerService := question.NewAnswerService(questionStore, questionService, logger)
 	correctAnswerService := question.NewCorrectAnswerService(questionStore, questionService, logger)
 	questionHandler := question.NewHandler(questionService, answerService, correctAnswerService, logger).
+		WithQuestionCreation(creationRunner).
 		WithSubmission(question.NewAnswerSubmissionOrchestrator(answerService, questionStore, questionStore))
 	syncContext, cancelSync := context.WithCancel(context.Background())
 	defer cancelSync()
 	go question.RunAnswerSynchronization(syncContext, questionStore, logger)
+	go content.RunUploadRecovery(syncContext, pool, logger)
 
 	contentQueries := content.New(pool)
 	contentService := content.NewService(contentQueries, logger)
-	contentHandler := content.NewHandler(contentService, logger)
+	contentHandler := content.NewHandler(contentService, logger).
+		WithTextCreation(contentService, creationRunner).
+		WithMediaCreation(contentService, resourcecreate.NewUploadRunner(mediaPool))
 
 	chatQueriers := chat.New(pool)
 	chatProvider := chat.NewProvider(cfg.LLMURL, &http.Client{}, nil)
@@ -111,6 +136,19 @@ func main() {
 	userService := user.NewService(userStore, logger)
 	userHandler := user.NewHandler(userService, logger)
 	experimentStore := experiment.NewStore(pool)
+	resourceVisibility := auth.ResourceVisibility{
+		Roles: authStore,
+		CurrentExperiment: func(ctx context.Context, studentID uuid.UUID) (uuid.UUID, error) {
+			current, err := experimentStore.ListCurrentForStudent(ctx, studentID)
+			if err != nil || len(current) != 1 {
+				return uuid.Nil, err
+			}
+			return current[0].ID, nil
+		},
+	}
+	visibleResources := content.NewVisibleResources(contentQueries, resourceVisibility, logger)
+	contentHandler.WithVisibility(visibleResources)
+	questionHandler.WithVisibility(questionStore.Queries, resourceVisibility)
 	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger)
 	experimentHandler := experiment.NewHandler(experimentService, logger)
 
@@ -119,7 +157,8 @@ func main() {
 	courseHandler := course.NewHandler(courseService, logger)
 
 	pageStore := page.NewStore(pool)
-	blockService := page.NewBlockService(pageStore, pageStore, contentService, questionService, logger)
+	blockService := page.NewBlockService(pageStore, pageStore, contentService, questionService, logger).
+		WithContentReferenceAccess(visibleResources.CheckReference)
 	pageService := page.NewPageService(pageStore, blockService, courseService, logger)
 	pageHandler := page.NewHandler(pageService, blockService, logger)
 	pageVisitStore := pagevisit.NewStore(pool)
@@ -144,7 +183,7 @@ func main() {
 	courseHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	experimentHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	questionHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
-	contentHandler.RegisterRoutes(mux, protectedMiddlewareSet)
+	contentHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	chatHandler.RegisterRoutes(mux, protectedMiddlewareSet)
 	pageHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	pageVisitHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)

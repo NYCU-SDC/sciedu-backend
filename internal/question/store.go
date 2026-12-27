@@ -33,6 +33,11 @@ func (s *Store) WithinTx(ctx context.Context, fn func(QuestionQuerier, OptionQue
 	}()
 
 	q := s.WithTx(tx)
+	// A statement after a mutation lock waits must observe a fresh snapshot,
+	// including submissions that committed while the lock was held elsewhere.
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
 	if err := fn(q, q); err != nil {
 		return err
 	}

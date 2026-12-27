@@ -1,0 +1,11 @@
+CREATE TABLE resource_creation_replays (
+    actor_id UUID NOT NULL,
+    method TEXT NOT NULL,
+    resource_path TEXT NOT NULL,
+    idempotency_key UUID NOT NULL,
+    request_hash BYTEA NOT NULL,
+    response_status INTEGER NOT NULL,
+    response_body BYTEA NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (actor_id, method, resource_path, idempotency_key)
+);

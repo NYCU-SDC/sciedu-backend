@@ -16,12 +16,16 @@ import (
 	problemutil "github.com/NYCU-SDC/summer/pkg/problem"
 	"github.com/go-playground/validator/v10"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"go.uber.org/zap"
 
 	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/resourcecreate"
 )
 
 type Handler struct {
+	reads                questionReader
+	createQuestion       func(context.Context, resourcecreate.Scope, QuestionRequest, []QuestionOptionRequest) (resourcecreate.Response, error)
 	resultService        *AnswerResultService
 	resultRoles          auth.RoleQuerier
 	submission           AnswerSubmitter
@@ -32,6 +36,10 @@ type Handler struct {
 	problemWriter        *problemutil.HttpWriter
 	validator            *validator.Validate
 }
+
+// The contract caps individual strings but does not cap the number of options.
+// Bound the total JSON envelope separately from those field validations.
+const maxQuestionJSONBytes = 5 << 20
 
 func (h *Handler) WithResults(service *AnswerResultService, roles auth.RoleQuerier) *Handler {
 	h.resultService, h.resultRoles = service, roles
@@ -45,6 +53,13 @@ type AnswerSubmitter interface {
 // WithSubmission installs the scoped submission boundary; production must supply it.
 func (h *Handler) WithSubmission(submission AnswerSubmitter) *Handler {
 	h.submission = submission
+	return h
+}
+
+func (h *Handler) WithQuestionCreation(runner *resourcecreate.Runner) *Handler {
+	h.createQuestion = func(ctx context.Context, scope resourcecreate.Scope, question QuestionRequest, options []QuestionOptionRequest) (resourcecreate.Response, error) {
+		return h.questionService.createIdempotent(ctx, runner, scope, question, options)
+	}
 	return h
 }
 
@@ -160,10 +175,21 @@ func NewHandler(
 		correctAnswerService: correctAnswerService,
 		logger:               logger,
 		problemWriter: problemutil.NewWithMapping(func(err error) problemutil.Problem {
+			if problem := resourcecreate.Problem(err); problem.Status != 0 {
+				return problem
+			}
 			if errors.Is(err, errInvalidQuestionPayload) ||
 				errors.Is(err, errInvalidAnswerPayload) ||
 				errors.Is(err, errInvalidCorrectAnswerPayload) {
 				return problemutil.NewValidateProblem(err.Error())
+			}
+			if errors.Is(err, errQuestionProtectedCourse) {
+				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
+					Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: errQuestionProtectedCourse.Error()}
+			}
+			if errors.Is(err, errQuestionHasSubmissions) || errors.Is(err, errQuestionUpdateCorrectAnswer) || errors.Is(err, errQuestionUpdateReferenced) {
+				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
+					Type: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409", Detail: err.Error()}
 			}
 			// A question referenced by a page block is protected by ON DELETE
 			// RESTRICT, which summer leaves unmapped.
@@ -200,11 +226,16 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil
 		correctAnswerAccess = middlewares.Append(authorizer.RequireAnyRole(auth.EXPERIMENTER, auth.ADMIN))
 	}
 
-	handle("GET /api/questions", middlewares, h.List)
-	handle("POST /api/questions", middlewares, h.Create)
-	handle("GET /api/questions/{id}", middlewares, h.Get)
-	handle("PUT /api/questions/{id}", middlewares, h.Update)
-	handle("DELETE /api/questions/{id}", middlewares, h.Delete)
+	if h.reads != nil {
+		handle("GET /api/questions", middlewares, h.List)
+		handle("GET /api/questions/{id}", middlewares, h.Get)
+	}
+	if authorizer != nil {
+		manage := authorizer.RequireAnyRole(auth.ADMIN, auth.EXPERIMENTER)
+		handle("POST /api/questions", middlewares, manage(h.Create))
+		handle("PUT /api/questions/{id}", middlewares, manage(h.Update))
+		handle("DELETE /api/questions/{id}", middlewares, manage(h.Delete))
+	}
 	handle("GET /api/questions/{id}/correct-answer", correctAnswerAccess, h.GetCorrectAnswer)
 	handle("PUT /api/questions/{id}/correct-answer", correctAnswerAccess, h.UpsertCorrectAnswer)
 	handle("POST /api/questions/{id}/answers", middlewares, h.SubmitAnswer)
@@ -260,20 +291,10 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
 
-	questions, err := h.questionService.List(ctx)
+	resp, err := h.reads.readProjections(ctx, pgtype.UUID{})
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
-	}
-
-	resp := make([]questionResponse, 0, len(questions))
-	for _, q := range questions {
-		item, err := h.buildQuestionResponse(ctx, q)
-		if err != nil {
-			h.problemWriter.WriteError(ctx, w, err, logger)
-			return
-		}
-		resp = append(resp, item)
 	}
 
 	handlerutil.WriteJSONResponse(w, http.StatusOK, resp)
@@ -289,32 +310,41 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	question, err := h.questionService.Get(ctx, id)
+	items, err := h.reads.readProjections(ctx, pgtype.UUID{Bytes: id, Valid: true})
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
 
-	resp, err := h.buildQuestionResponse(ctx, question)
-	if err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
+	if len(items) == 0 {
+		h.problemWriter.WriteError(ctx, w, missingQuestion(id), logger)
 		return
 	}
 
-	handlerutil.WriteJSONResponse(w, http.StatusOK, resp)
+	handlerutil.WriteJSONResponse(w, http.StatusOK, items[0])
 }
 
 func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
 
-	var req createUpdateQuestionRequest
-	if err := handlerutil.ParseAndValidateRequestBody(ctx, h.validator, r, &req); err != nil {
+	scope, err := resourcecreate.ScopeFromRequest(r)
+	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
+	var req createUpdateQuestionRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxQuestionJSONBytes)
+	if err := handlerutil.ParseAndValidateRequestBody(ctx, h.validator, r, &req); err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: %v", errInvalidQuestionPayload, err), logger)
+		return
+	}
 
-	question, err := h.questionService.CreateWithOptions(ctx, QuestionRequest{
+	if h.createQuestion == nil {
+		h.problemWriter.WriteError(ctx, w, errors.New("question creation is not configured"), logger)
+		return
+	}
+	response, err := h.createQuestion(ctx, scope, QuestionRequest{
 		Type:    req.Type,
 		Content: req.Content,
 	}, req.toQuestionOptionRequests())
@@ -323,13 +353,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.buildQuestionResponse(ctx, question)
-	if err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
-		return
-	}
-
-	handlerutil.WriteJSONResponse(w, http.StatusCreated, resp)
+	resourcecreate.WriteResponse(w, response)
 }
 
 func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
@@ -343,21 +367,16 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req createUpdateQuestionRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxQuestionJSONBytes)
 	if err := handlerutil.ParseAndValidateRequestBody(ctx, h.validator, r, &req); err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: %v", errInvalidQuestionPayload, err), logger)
 		return
 	}
 
-	question, err := h.questionService.UpdateWithOptions(ctx, id, QuestionRequest{
+	resp, err := h.questionService.UpdateWithOptions(ctx, id, QuestionRequest{
 		Type:    req.Type,
 		Content: req.Content,
 	}, req.toQuestionOptionRequests())
-	if err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
-		return
-	}
-
-	resp, err := h.buildQuestionResponse(ctx, question)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
@@ -372,11 +391,6 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 
 	id, err := h.parseID(r.PathValue("id"))
 	if err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
-		return
-	}
-
-	if _, err := h.questionService.Get(ctx, id); err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
@@ -503,7 +517,7 @@ func (h *Handler) parseID(raw string) (uuid.UUID, error) {
 	return handlerutil.ParseUUID(raw)
 }
 
-func (h *Handler) buildQuestionResponse(ctx context.Context, q Question) (questionResponse, error) {
+func (s *QuestionService) buildQuestionResponse(ctx context.Context, q Question) (questionResponse, error) {
 	resp := questionResponse{
 		ID:      q.ID,
 		Type:    q.Type,
@@ -514,7 +528,7 @@ func (h *Handler) buildQuestionResponse(ctx context.Context, q Question) (questi
 		return resp, nil
 	}
 
-	opts, err := h.questionService.ListOptionsByQuestion(ctx, q.ID)
+	opts, err := s.ListOptionsByQuestion(ctx, q.ID)
 	if err != nil {
 		return questionResponse{}, err
 	}

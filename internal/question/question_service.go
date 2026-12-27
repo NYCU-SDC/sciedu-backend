@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 
+	"sciedu-backend/internal/resourcecreate"
+
 	databaseutil "github.com/NYCU-SDC/summer/pkg/database"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 )
@@ -33,6 +36,12 @@ type QuestionQuerier interface {
 	CreateQuestion(ctx context.Context, arg CreateQuestionParams) (Question, error)
 	UpdateQuestion(ctx context.Context, arg UpdateQuestionParams) (Question, error)
 	DeleteQuestion(ctx context.Context, id uuid.UUID) error
+	LockAnswerQuestion(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
+	QuestionHasSubmissions(ctx context.Context, id uuid.UUID) (bool, error)
+	QuestionHasPageBlocks(ctx context.Context, id uuid.UUID) (bool, error)
+	LockQuestionCourses(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error)
+	ReviseQuestionCourses(ctx context.Context, id uuid.UUID, locked []uuid.UUID) error
+	QuestionHasCorrectAnswer(ctx context.Context, id uuid.UUID) (bool, error)
 }
 
 type QuestionTransactor interface {
@@ -96,7 +105,22 @@ func (s *QuestionService) Update(ctx context.Context, id uuid.UUID, arg Question
 }
 
 func (s *QuestionService) Delete(ctx context.Context, id uuid.UUID) error {
-	err := s.querier.DeleteQuestion(ctx, id)
+	err := s.withinTx(ctx, func(q QuestionQuerier, _ OptionQuerier) error {
+		if err := s.lockQuestionWithoutSubmissions(ctx, q, id); err != nil {
+			return err
+		}
+		linked, err := q.QuestionHasPageBlocks(ctx, id)
+		if err != nil {
+			return err
+		}
+		if linked {
+			return errQuestionReferenced
+		}
+		return q.DeleteQuestion(ctx, id)
+	})
+	if errors.Is(err, errQuestionHasSubmissions) || errors.Is(err, errQuestionReferenced) {
+		return err
+	}
 	// A question still referenced by a page block is protected by ON DELETE RESTRICT,
 	// which Postgres reports as 23001 -- not the 23503 that summer knows about. This
 	// has to be caught before WrapDBError buries it in an InternalServerError, which
@@ -109,6 +133,22 @@ func (s *QuestionService) Delete(ctx context.Context, id uuid.UUID) error {
 	return databaseutil.WrapDBErrorWithKeyValue(err, "questions", "id", id.String(), s.logger, "delete question")
 }
 
+// Keep the lock through the mutation. Submission and correct-answer writes
+// take this same lock. Check submissions in a separate statement after waiting.
+func (s *QuestionService) lockQuestionWithoutSubmissions(ctx context.Context, q QuestionQuerier, id uuid.UUID) error {
+	if _, err := q.LockAnswerQuestion(ctx, id); err != nil {
+		return err
+	}
+	hasSubmissions, err := q.QuestionHasSubmissions(ctx, id)
+	if err != nil {
+		return err
+	}
+	if hasSubmissions {
+		return errQuestionHasSubmissions
+	}
+	return nil
+}
+
 func (s *QuestionService) CreateWithOptions(ctx context.Context, arg QuestionRequest, options []QuestionOptionRequest) (Question, error) {
 	if err := validateQuestionOptions(arg.Type, options); err != nil {
 		return Question{}, err
@@ -117,17 +157,9 @@ func (s *QuestionService) CreateWithOptions(ctx context.Context, arg QuestionReq
 	var question Question
 	err := s.withinTx(ctx, func(questionQuerier QuestionQuerier, optionQuerier OptionQuerier) error {
 		txQuestionService := NewQuestionService(questionQuerier, NewOptionService(optionQuerier, s.logger), s.logger)
-		created, err := txQuestionService.Create(ctx, arg)
-		if err != nil {
-			return err
-		}
-
-		if err := txQuestionService.SyncQuestionOptions(ctx, created.ID, arg.Type, options, false); err != nil {
-			return err
-		}
-
-		question = created
-		return nil
+		var err error
+		question, err = txQuestionService.createWithOptions(ctx, arg, options)
+		return err
 	})
 	if err != nil {
 		return Question{}, err
@@ -136,16 +168,77 @@ func (s *QuestionService) CreateWithOptions(ctx context.Context, arg QuestionReq
 	return question, nil
 }
 
-func (s *QuestionService) UpdateWithOptions(ctx context.Context, id uuid.UUID, arg QuestionRequest, options []QuestionOptionRequest) (Question, error) {
-	if err := validateQuestionOptions(arg.Type, options); err != nil {
+func (s *QuestionService) createWithOptions(ctx context.Context, arg QuestionRequest, options []QuestionOptionRequest) (Question, error) {
+	created, err := s.Create(ctx, arg)
+	if err != nil {
 		return Question{}, err
 	}
+	if err := s.SyncQuestionOptions(ctx, created.ID, arg.Type, options, false); err != nil {
+		return Question{}, err
+	}
+	return created, nil
+}
 
-	var question Question
+func (s *QuestionService) createIdempotent(ctx context.Context, runner *resourcecreate.Runner, scope resourcecreate.Scope, arg QuestionRequest, options []QuestionOptionRequest) (resourcecreate.Response, error) {
+	if err := validateQuestionOptions(arg.Type, options); err != nil {
+		return resourcecreate.Response{}, err
+	}
+	payload := struct {
+		Question QuestionRequest
+		Options  []QuestionOptionRequest
+	}{arg, options}
+
+	return runner.Run(ctx, scope, payload, func(tx pgx.Tx) (resourcecreate.Response, error) {
+		q := New(tx)
+		service := NewQuestionService(q, NewOptionService(q, s.logger), s.logger)
+		created, err := service.createWithOptions(ctx, arg, options)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		response, err := service.buildQuestionResponse(ctx, created)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		return resourcecreate.Created(response)
+	})
+}
+
+func (s *QuestionService) UpdateWithOptions(ctx context.Context, id uuid.UUID, arg QuestionRequest, options []QuestionOptionRequest) (questionResponse, error) {
+	if err := validateQuestionOptions(arg.Type, options); err != nil {
+		return questionResponse{}, err
+	}
+
+	var response questionResponse
 	err := s.withinTx(ctx, func(questionQuerier QuestionQuerier, optionQuerier OptionQuerier) error {
 		txQuestionService := NewQuestionService(questionQuerier, NewOptionService(optionQuerier, s.logger), s.logger)
-		if _, err := txQuestionService.Get(ctx, id); err != nil {
+		courses, err := questionQuerier.LockQuestionCourses(ctx, id)
+		if err != nil {
+			return databaseutil.WrapDBError(err, s.logger, "lock courses referencing question")
+		}
+		if err := s.lockQuestionWithoutSubmissions(ctx, questionQuerier, id); err != nil {
+			if errors.Is(err, errQuestionHasSubmissions) {
+				return err
+			}
+			return databaseutil.WrapDBErrorWithKeyValue(err, "questions", "id", id.String(), s.logger, "lock question for update")
+		}
+		if err := questionQuerier.ReviseQuestionCourses(ctx, id, courses); err != nil {
+			if errors.Is(err, errQuestionUpdateReferenced) {
+				return err
+			}
+			return databaseutil.WrapDBError(err, s.logger, "check and revise courses referencing question")
+		}
+		current, err := txQuestionService.Get(ctx, id)
+		if err != nil {
 			return err
+		}
+		if current.Type != "TEXT" || arg.Type != "TEXT" {
+			hasCorrectAnswer, err := questionQuerier.QuestionHasCorrectAnswer(ctx, id)
+			if err != nil {
+				return databaseutil.WrapDBError(err, s.logger, "check stored correct answer")
+			}
+			if hasCorrectAnswer {
+				return errQuestionUpdateCorrectAnswer
+			}
 		}
 
 		updated, err := txQuestionService.Update(ctx, id, arg)
@@ -157,14 +250,14 @@ func (s *QuestionService) UpdateWithOptions(ctx context.Context, id uuid.UUID, a
 			return err
 		}
 
-		question = updated
-		return nil
+		response, err = txQuestionService.buildQuestionResponse(ctx, updated)
+		return err
 	})
 	if err != nil {
-		return Question{}, err
+		return questionResponse{}, err
 	}
 
-	return question, nil
+	return response, nil
 }
 
 func (s *QuestionService) SyncQuestionOptions(ctx context.Context, questionID uuid.UUID, questionType string, options []QuestionOptionRequest, replace bool) error {
