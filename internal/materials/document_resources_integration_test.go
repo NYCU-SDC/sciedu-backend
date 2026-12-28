@@ -112,8 +112,8 @@ func TestDocumentResourceGuards(t *testing.T) {
 	in.ActorID = f.actorID
 	original, err := svc.SaveDocument(ctx, in)
 	require.NoError(t, err)
-	for _, state := range []string{"USED", "UNKNOWN"} {
-		_, err = pool.Exec(ctx, "UPDATE course_resource_state SET usage_state=$1 WHERE course_id=$2", state, f.courseID)
+	for _, state := range []string{"USED", "UNCONFIRMED"} {
+		_, err = pool.Exec(ctx, "UPDATE courses SET usage_state=$1 WHERE id=$2", state, f.courseID)
 		require.NoError(t, err)
 		_, err = svc.SaveDocument(ctx, f.saveInput(t, f.body(2), uuid.New()))
 		require.ErrorIs(t, err, ErrCourseNotEditable)

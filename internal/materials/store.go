@@ -145,16 +145,12 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		return SaveResult{}, err
 	}
 
-	usage, err := q.DocumentUsage(ctx, courseID)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	if usage != "NEVER_USED" {
-		return SaveResult{}, ErrCourseNotEditable
-	}
 	header, err := q.GetCourseDocumentHeader(ctx, courseID)
 	if err != nil {
 		return SaveResult{}, err
+	}
+	if header.UsageState != CourseUsageStateNEVERUSED {
+		return SaveResult{}, ErrCourseNotEditable
 	}
 	if header.Revision != expectedRevision {
 		return SaveResult{}, ErrRevisionConflict
@@ -164,59 +160,6 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		return SaveResult{}, err
 	}
 	if err := verifyResources(ctx, q, recordID, doc); err != nil {
-		return SaveResult{}, err
-	}
-
-	incomingSet := map[uuid.UUID]struct{}{}
-	incomingPages := make([]uuid.UUID, 0, len(doc.pages))
-	incomingBlocks := make([]uuid.UUID, 0)
-	for _, pg := range doc.pages {
-		incomingSet[pg.id] = struct{}{}
-		incomingPages = append(incomingPages, pg.id)
-		for _, b := range pg.blocks {
-			incomingSet[b.id] = struct{}{}
-			incomingBlocks = append(incomingBlocks, b.id)
-		}
-	}
-
-	// Reject reuse of a page/block id retired by an earlier save (node ids live in JSONB, untracked).
-	incoming := append(append(make([]uuid.UUID, 0, len(incomingPages)+len(incomingBlocks)), incomingPages...), incomingBlocks...)
-	if len(incoming) > 0 {
-		reused, err := q.CountRetiredIDsInSet(ctx, CountRetiredIDsInSetParams{CourseID: courseID, Column2: incoming})
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if reused > 0 {
-			return SaveResult{}, fmt.Errorf("%w: reuse of a deleted page or block id", ErrInvalidInput)
-		}
-	}
-
-	// Reject an incoming id that already belongs to another course; the upsert would otherwise
-	// silently steal that page/block without touching the source course's revision.
-	if len(incomingPages) > 0 {
-		foreign, err := q.CountForeignPageIDs(ctx, CountForeignPageIDsParams{CourseID: courseID, Column2: incomingPages})
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if foreign > 0 {
-			return SaveResult{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
-		}
-	}
-	if len(incomingBlocks) > 0 {
-		foreign, err := q.CountForeignBlockIDs(ctx, CountForeignBlockIDsParams{CourseID: courseID, Column2: incomingBlocks})
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if foreign > 0 {
-			return SaveResult{}, fmt.Errorf("%w: block id already belongs to another course", ErrInvalidInput)
-		}
-	}
-	currentPages, err := q.ListCoursePageIDs(ctx, courseID)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	currentBlocks, err := q.ListCourseBlockIDs(ctx, courseID)
-	if err != nil {
 		return SaveResult{}, err
 	}
 
@@ -232,6 +175,10 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		PresetSelection: doc.presetSelection,
 		PresetID:        presetID,
 	}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolationCode {
+			return SaveResult{}, ErrCodeConflict
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SaveResult{}, ErrRevisionConflict
 		}
@@ -249,7 +196,7 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 			Presentation: pg.presentation,
 		})
 		if err != nil {
-			return SaveResult{}, err
+			return SaveResult{}, identityError(err)
 		}
 		if affected == 0 {
 			return SaveResult{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
@@ -257,7 +204,7 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		pageIDs = append(pageIDs, pg.id)
 	}
 	if err := q.DeleteDocumentPagesNotIn(ctx, DeleteDocumentPagesNotInParams{CourseID: courseID, Column2: pageIDs}); err != nil {
-		return SaveResult{}, err
+		return SaveResult{}, identityError(err)
 	}
 
 	for _, pg := range doc.pages {
@@ -273,34 +220,16 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 				CourseID:     courseID,
 			})
 			if err != nil {
-				return SaveResult{}, err
+				return SaveResult{}, identityError(err)
 			}
 			if affected == 0 {
-				return SaveResult{}, fmt.Errorf("%w: block id or page reference crosses courses", ErrInvalidInput)
+				return SaveResult{}, fmt.Errorf("%w: block id belongs to another page", ErrInvalidInput)
 			}
 			blockIDs = append(blockIDs, b.id)
 		}
 	}
 	if err := q.DeleteDocumentBlocksNotIn(ctx, DeleteDocumentBlocksNotInParams{CourseID: courseID, Column2: blockIDs}); err != nil {
 		return SaveResult{}, err
-	}
-
-	// Retire ids that existed before this save but are absent from the new snapshot.
-	retired := make([]uuid.UUID, 0)
-	for _, id := range currentPages {
-		if _, kept := incomingSet[id]; !kept {
-			retired = append(retired, id)
-		}
-	}
-	for _, id := range currentBlocks {
-		if _, kept := incomingSet[id]; !kept {
-			retired = append(retired, id)
-		}
-	}
-	if len(retired) > 0 {
-		if err := q.RecordRetiredIDs(ctx, RecordRetiredIDsParams{CourseID: courseID, Column2: retired}); err != nil {
-			return SaveResult{}, err
-		}
 	}
 
 	parts, err := readParts(ctx, q, courseID)
@@ -340,29 +269,22 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID, recordI
 		}
 		return SaveResult{}, err
 	}
-	header, err := q.GetCourseDocumentHeader(ctx, sourceID)
+	source, err := readParts(ctx, q, sourceID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return SaveResult{}, ErrNotFound
-		}
 		return SaveResult{}, err
 	}
-	if len(header.Presentation) == 0 {
-		// Legacy source; conversion is not implemented yet.
-		return SaveResult{}, ErrUnsupportedVersion
-	}
-	if header.Revision != req.ExpectedSourceRevision {
+	if source.header.Revision != req.ExpectedSourceRevision {
 		return SaveResult{}, ErrRevisionConflict
 	}
-
-	pages, err := q.ListPagesForDocument(ctx, sourceID)
-	if err != nil {
+	if len(source.header.Presentation) == 0 {
+		if err := projectLegacy(&source); err != nil {
+			return SaveResult{}, err
+		}
+	}
+	if err := validateStoredDocument(source); err != nil {
 		return SaveResult{}, err
 	}
-	blocks, err := q.ListBlocksForDocument(ctx, sourceID)
-	if err != nil {
-		return SaveResult{}, err
-	}
+	header, pages, blocks := source.header, source.pages, source.blocks
 
 	maps := idMaps{
 		page:  make(map[uuid.UUID]uuid.UUID, len(pages)),
@@ -464,9 +386,18 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 
+	if _, err := q.LockDocumentCourse(ctx, courseID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SaveResult{}, ErrNotFound
+		}
+		return SaveResult{}, err
+	}
 	parts, err := readParts(ctx, q, courseID)
 	if err != nil {
 		return SaveResult{}, err
+	}
+	if parts.header.Revision != expectedRevision {
+		return SaveResult{}, ErrRevisionConflict
 	}
 	if len(parts.header.Presentation) == 0 {
 		return SaveResult{}, ErrUnsupportedVersion
@@ -477,7 +408,7 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 		return SaveResult{}, err
 	}
 
-	newRevision, err := q.SetCourseStatus(ctx, SetCourseStatusParams{
+	header, err := q.SetCourseStatus(ctx, SetCourseStatusParams{
 		ID:       courseID,
 		Revision: expectedRevision,
 		Status:   target,
@@ -489,9 +420,6 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 		return SaveResult{}, err
 	}
 
-	header := parts.header
-	header.Status = target
-	header.Revision = newRevision
 	status, body, err := finalize(header, warnings)
 	if err != nil {
 		return SaveResult{}, err
@@ -647,16 +575,12 @@ func readParts(ctx context.Context, q *Queries, courseID uuid.UUID) (documentPar
 			return documentParts{}, err
 		}
 	}
-	usage, err := q.DocumentUsage(ctx, courseID)
-	if err != nil {
-		return documentParts{}, err
-	}
 	media, err := documentMedia(ctx, q, contents)
 	if err != nil {
 		return documentParts{}, err
 	}
 	return documentParts{
-		usage:    usage,
+		usage:    string(header.UsageState),
 		media:    media,
 		header:   header,
 		pages:    pages,
@@ -689,4 +613,12 @@ func dedupeUUIDs(ids []uuid.UUID) []uuid.UUID {
 		out = append(out, id)
 	}
 	return out
+}
+
+func identityError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.ConstraintName == "document_identity_pkey" {
+		return fmt.Errorf("%w: document id belongs to another page or has been retired", ErrInvalidInput)
+	}
+	return err
 }

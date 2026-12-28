@@ -114,7 +114,7 @@ func TestDocumentEditability(t *testing.T) {
 		{"NEVER_USED", ""}, {"USED", "FORMALLY_USED"}, {"UNKNOWN", "LEGACY_USAGE_UNCONFIRMED"}, {"", "LEGACY_USAGE_UNCONFIRMED"},
 	} {
 		t.Run(tt.usage, func(t *testing.T) {
-			editable, reason := projectEditability(tt.usage)
+			editable, reason := ProjectEditability(tt.usage)
 			require.Equal(t, tt.reason == "", editable)
 			if editable {
 				require.Nil(t, reason)

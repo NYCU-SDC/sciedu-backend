@@ -64,6 +64,9 @@ for SCHEMA in "${SCHEMA_FILES[@]}"; do
     echo >> "$OUTPUT_FILE"
 done
 
+# All packages see the same lifecycle columns and course-chat relations.
+cat ./internal/database/migrations/25_experiment_lifecycle_and_course_chat.up.sql >> "$OUTPUT_FILE"
+
 # Start generating sqlc.yaml
 mkdir -p "$(dirname "$SQLC_YAML")"
 cat > "$SQLC_YAML" << 'EOF'

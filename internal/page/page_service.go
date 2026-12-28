@@ -74,6 +74,7 @@ type PageRequest struct {
 
 // Detail mirrors the PageDetail model in pages.tsp: a page plus its blocks in display order.
 type Detail struct {
+	Revision int64
 	Page
 	Blocks []Block
 }
@@ -101,16 +102,17 @@ func NewPageService(querier PageStore, blockService *BlockService, courses Cours
 	}
 }
 
-func (s *PageService) ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, error) {
-	if _, err := s.courses.ByIDForActor(ctx, actorID, courseID); err != nil {
-		return nil, err
+func (s *PageService) ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, int64, error) {
+	parent, err := s.courses.ByIDForActor(ctx, actorID, courseID)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	pages, err := s.querier.ListPagesByCourse(ctx, courseID)
 	if err != nil {
-		return nil, databaseutil.WrapDBError(err, s.logger, "list pages by course")
+		return nil, 0, databaseutil.WrapDBError(err, s.logger, "list pages by course")
 	}
-	return pages, nil
+	return pages, parent.Revision, nil
 }
 
 func (s *PageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (Detail, error) {
@@ -118,7 +120,8 @@ func (s *PageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (D
 	if err != nil {
 		return Detail{}, databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "get page")
 	}
-	if _, err := s.courses.ByIDForActor(ctx, actorID, page.CourseID); err != nil {
+	parent, err := s.courses.ByIDForActor(ctx, actorID, page.CourseID)
+	if err != nil {
 		return Detail{}, err
 	}
 
@@ -127,7 +130,7 @@ func (s *PageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (D
 		return Detail{}, err
 	}
 
-	return Detail{Page: page, Blocks: blocks}, nil
+	return Detail{Revision: parent.Revision, Page: page, Blocks: blocks}, nil
 }
 
 func (s *PageService) ListBlocksForActor(ctx context.Context, actorID, pageID uuid.UUID) ([]Block, error) {

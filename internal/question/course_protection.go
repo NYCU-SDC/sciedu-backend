@@ -33,12 +33,10 @@ func (q *Queries) ReviseQuestionCourses(ctx context.Context, id uuid.UUID, locke
 		SELECT COALESCE(bool_or(
 			NOT (p.course_id = ANY($2::uuid[]))
 			OR c.presentation IS NOT NULL
-			OR s.schema_version IS DISTINCT FROM 1
-			OR s.usage_state IS DISTINCT FROM 'NEVER_USED'
-		), false), COALESCE(bool_or(s.usage_state IN ('USED', 'UNKNOWN')), false)
+			OR c.usage_state IS DISTINCT FROM 'NEVER_USED'
+		), false), COALESCE(bool_or(c.usage_state IN ('USED', 'UNCONFIRMED')), false)
 			FROM pages p JOIN page_blocks b ON b.page_id = p.id
 			JOIN courses c ON c.id = p.course_id
-			LEFT JOIN course_resource_state s ON s.course_id = p.course_id
 			WHERE b.question_id = $1`, id, locked).Scan(&blocked, &protected)
 	if err != nil {
 		return err

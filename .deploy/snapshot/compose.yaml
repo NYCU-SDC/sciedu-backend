@@ -18,6 +18,7 @@ services:
       - BASE_URL=https://${VERSION}.sciedu.sdc.nycu.club
       - DATABASE_URL=postgres://postgres:password@postgres:5432/sciedu?sslmode=disable
       - MIGRATION_SOURCE=file:///app/migrations
+      - LLM_SERVICE_TOKEN
       - LLM_URL=https://llm.dev.sciedu.sdc.nycu.club
       - GOOGLE_OAUTH_CLIENT_ID
       - GOOGLE_OAUTH_CLIENT_SECRET

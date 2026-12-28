@@ -119,12 +119,9 @@ func TestLegacyQuestionUpdateRevisesEveryEditableCoursePostgres(t *testing.T) {
 	checkRevisions(2)
 	_, err = pool.Exec(ctx, "UPDATE courses SET presentation=NULL WHERE id=$1", courses[1])
 	require.NoError(t, err)
-	for _, state := range []struct {
-		schema int
-		usage  string
-	}{{2, "NEVER_USED"}, {1, "USED"}, {1, "UNKNOWN"}} {
-		_, err := pool.Exec(ctx, "UPDATE course_resource_state SET schema_version=$2, usage_state=$3 WHERE course_id=$1", courses[1], state.schema, state.usage)
-		require.NoError(t, err)
+	for _, state := range []string{"UNCONFIRMED","USED"} {
+        _, err := pool.Exec(ctx, "UPDATE courses SET usage_state=$2 WHERE id=$1", courses[1], state)
+        require.NoError(t, err)
 		_, err = service.UpdateWithOptions(ctx, questionID, QuestionRequest{Type: "TEXT", Content: "blocked"}, nil)
 		require.ErrorIs(t, err, errQuestionUpdateReferenced)
 		checkRevisions(2)
@@ -152,7 +149,7 @@ func TestCourseProtectionSurvivesExperimentStatusRollbackPostgres(t *testing.T) 
 	assertState := func(want string) {
 		t.Helper()
 		var state string
-		require.NoError(t, pool.QueryRow(ctx, "SELECT usage_state FROM course_resource_state WHERE course_id=$1", course).Scan(&state))
+		require.NoError(t, pool.QueryRow(ctx, "SELECT usage_state FROM courses WHERE id=$1", course).Scan(&state))
 		require.Equal(t, want, state)
 	}
 	assertState("NEVER_USED")
@@ -206,6 +203,6 @@ func TestCourseProtectionSurvivesExperimentStatusRollbackPostgres(t *testing.T) 
 	_, err = pool.Exec(ctx, "INSERT INTO experiment_courses(experiment_id,course_id) VALUES ($1,$2)", experiment, late)
 	require.NoError(t, err)
 	var state string
-	require.NoError(t, pool.QueryRow(ctx, "SELECT usage_state FROM course_resource_state WHERE course_id=$1", late).Scan(&state))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT usage_state FROM courses WHERE id=$1", late).Scan(&state))
 	require.Equal(t, "USED", state)
 }

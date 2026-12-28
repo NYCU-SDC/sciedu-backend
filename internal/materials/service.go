@@ -1,6 +1,7 @@
 package materials
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,11 +25,16 @@ func NewService(store *Store, logger *zap.Logger) *Service {
 	return &Service{store: store, catalog: unreachablePresetCatalog{}, logger: logger}
 }
 
-// ReadDocument builds the EditorDocument for a native v2 course (legacy → ErrUnsupportedVersion).
+// ReadDocument builds the EditorDocument without migrating legacy rows.
 func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error) {
 	parts, err := s.store.snapshot(ctx, courseID)
 	if err != nil {
 		return EditorDocument{}, err
+	}
+	if len(parts.header.Presentation) == 0 {
+		if err := projectLegacy(&parts); err != nil {
+			return EditorDocument{}, err
+		}
 	}
 	doc, err := assembleDocument(parts)
 	if err != nil {
@@ -118,6 +124,15 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	if err != nil {
 		return SaveResult{}, err
 	}
+	if header.UsageState != CourseUsageStateNEVERUSED {
+		return SaveResult{}, ErrCourseNotEditable
+	}
+	if header.Revision != in.Request.ExpectedRevision {
+		return SaveResult{}, ErrRevisionConflict
+	}
+	if err := validatePresentations(in.Request.Document); err != nil {
+		return SaveResult{}, err
+	}
 	doc, err := validateAndNormalize(in.Request.Document, header)
 	if err != nil {
 		return SaveResult{}, err
@@ -131,7 +146,13 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	if err != nil {
 		return SaveResult{}, err
 	}
-	availability := s.presetAvailability(ctx, doc.presetSelection, doc.presetID)
+	availability := "AVAILABLE"
+	if len(presetWarnings) > 0 {
+		availability = "REMOVED"
+		if presetWarnings[0].Code == "PRESET_AVAILABILITY_UNKNOWN" {
+			availability = "UNKNOWN"
+		}
+	}
 
 	return s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, recordID, doc, func(parts documentParts) (int32, []byte, error) {
 		if parts.header.Status == CourseStatusPUBLISHED {
@@ -145,7 +166,7 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 		}
 		editorDoc.Warnings = append(editorDoc.Warnings, presetWarnings...)
 		if editorDoc.Preset.Selection == "SELECTED" && editorDoc.Preset.PresetID != nil {
-			editorDoc.Preset.Availability = availability
+			editorDoc.Preset.Availability = &availability
 		}
 		body, err := json.Marshal(editorDoc)
 		if err != nil {
@@ -156,6 +177,14 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 }
 
 func fingerprintBody(body []byte) string {
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if json.Valid(body) && decoder.Decode(&value) == nil {
+		if canonical, err := json.Marshal(value); err == nil {
+			body = canonical
+		}
+	}
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
 }

@@ -45,3 +45,15 @@ func (s *Service) checkPreset(ctx context.Context, doc normalizedDoc) ([]warning
 		return nil, nil
 	}
 }
+
+type presetIDs func(context.Context) (map[string]bool, error)
+
+func (f presetIDs) Lookup(ctx context.Context, id string) (bool, error) {
+	ids, err := f(ctx)
+	return ids[id], err
+}
+
+func (s *Service) WithPresetCatalog(fetch func(context.Context) (map[string]bool, error)) *Service {
+	s.catalog = presetIDs(fetch)
+	return s
+}

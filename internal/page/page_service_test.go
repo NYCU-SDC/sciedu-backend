@@ -35,7 +35,7 @@ func TestPageServiceReadAuthorization(t *testing.T) {
 		}
 		courses := &fakeCourseLookup{}
 
-		pages, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
+		pages, _, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -59,7 +59,7 @@ func TestPageServiceReadAuthorization(t *testing.T) {
 			},
 		}
 
-		_, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
+		_, _, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
 		if !errors.Is(err, handlerutil.ErrForbidden) {
 			t.Fatalf("expected forbidden, got %v", err)
 		}

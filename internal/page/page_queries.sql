@@ -62,4 +62,4 @@ RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.pre
 
 -- name: LegacyCourseEditable :one
 -- The caller already holds the course lock. Missing history is not proof of editability.
-SELECT EXISTS (SELECT 1 FROM course_resource_state WHERE course_id = $1 AND usage_state = 'NEVER_USED');
+SELECT EXISTS (SELECT 1 FROM courses WHERE id = $1 AND usage_state = 'NEVER_USED');

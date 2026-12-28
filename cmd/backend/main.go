@@ -102,9 +102,15 @@ func main() {
 		WithMediaCreation(contentService, resourcecreate.NewUploadRunner(mediaPool))
 
 	chatQueriers := chat.New(pool)
-	chatProvider := chat.NewProvider(cfg.LLMURL, &http.Client{}, nil)
+	llmHeaders := make(http.Header)
+	if cfg.LLMServiceToken != "" {
+		llmHeaders.Set("Authorization", "Bearer "+cfg.LLMServiceToken)
+	}
+	llmTransport := http.DefaultTransport.(*http.Transport).Clone()
+	llmTransport.ResponseHeaderTimeout = 30 * time.Second
+	chatProvider := chat.NewProvider(cfg.LLMURL, &http.Client{Transport: llmTransport}, llmHeaders)
 	chatStreamHub := chat.NewStreamHub()
-	chatService := chat.NewService(chatProvider, chatQueriers, chatStreamHub, logger)
+	chatService := chat.NewService(pool, chatProvider, chatQueriers, chatStreamHub, logger)
 	chatHandler := chat.NewHandler(chatService, logger)
 	mux := http.NewServeMux()
 
@@ -152,15 +158,15 @@ func main() {
 	visibleResources := content.NewVisibleResources(contentQueries, resourceVisibility, logger)
 	contentHandler.WithVisibility(visibleResources)
 	questionHandler.WithVisibility(questionStore.Queries, resourceVisibility)
-	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger)
+	experimentService := experiment.NewServiceWithRoles(experimentStore, authStore, logger).WithPresetCatalog(chatProvider.PresetIDs)
 	experimentHandler := experiment.NewHandler(experimentService, logger)
 
 	materialsStore := materials.NewStore(pool)
-	materialsService := materials.NewService(materialsStore, logger)
+	materialsService := materials.NewService(materialsStore, logger).WithPresetCatalog(chatProvider.PresetIDs)
 
 	courseStore := course.NewStore(pool)
 	courseService := course.NewService(courseStore, authStore, courseStore, logger)
-	courseHandler := course.NewHandler(courseService, materialsService, logger)
+	courseHandler := course.NewHandler(courseService, materialsService, logger).WithCreation(creationRunner).WithPresetCatalog(chatProvider.PresetIDs)
 
 	pageStore := page.NewStore(pool)
 	blockService := page.NewBlockService(pageStore, pageStore, contentService, questionService, logger).
@@ -192,7 +198,7 @@ func main() {
 	experimentHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	questionHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	contentHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
-	chatHandler.RegisterRoutes(mux, protectedMiddlewareSet)
+	chatHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	pageHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	pageVisitHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)
 	progressHandler.RegisterRoutes(mux, protectedMiddlewareSet, authorizer)

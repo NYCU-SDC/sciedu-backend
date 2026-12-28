@@ -1,10 +1,12 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -20,6 +22,8 @@ import (
 )
 
 type Store interface {
+	Presets(context.Context) ([]Preset, error)
+	CourseChat(context.Context, uuid.UUID, CourseContext, bool) (*uuid.UUID, bool, error)
 	CreateChat(ctx context.Context, userID uuid.UUID) (uuid.UUID, error)
 	GetChat(ctx context.Context, userID uuid.UUID, chatID uuid.UUID) (Chat, []MessageReturn, error)
 	CreateMessage(ctx context.Context, userID uuid.UUID, chatID uuid.UUID, content string, previousID uuid.UUID, preset string) (CreateMessageReturn, error)
@@ -51,6 +55,13 @@ func NewHandler(store Store, logger *zap.Logger) *Handler {
 	return &Handler{
 		logger: logger,
 		problemWriter: problemutil.NewWithMapping(func(err error) problemutil.Problem {
+			if errors.Is(err, handlerutil.ErrNotFound) {
+				return problemutil.NewNotFoundProblem("chat resource not found")
+			}
+			var kind courseError
+			if errors.As(err, &kind) {
+				return kind.problem()
+			}
 			var bpe bodyParseError
 			if errors.As(err, &bpe) {
 				return problemutil.NewBadRequestProblem(bpe.Error())
@@ -62,7 +73,7 @@ func NewHandler(store Store, logger *zap.Logger) *Handler {
 	}
 }
 
-func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil.Set) {
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil.Set, authorizer *auth.Authorizer) {
 	handle := func(pattern string, fn http.HandlerFunc) {
 		if middlewares != nil {
 			fn = middlewares.HandlerFunc(fn)
@@ -70,6 +81,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil
 		mux.HandleFunc(pattern, fn)
 	}
 
+	handle("GET /api/chat/presets", authorizer.RequireAnyRole(auth.ADMIN, auth.EXPERIMENTER)(h.ListPresets))
+	handle("GET /api/chat/course", h.LookupCourseChat)
 	handle("GET /api/chat", h.ListChats)
 	handle("POST /api/chat", h.CreateChat)
 	handle("GET /api/chat/stream/{messageID}", h.Stream)
@@ -88,12 +101,33 @@ func (h *Handler) CreateChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var body *struct {
+		Course json.RawMessage `json:"courseContext"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&body)
+	if err != io.EOF && (err != nil || body == nil || dec.Decode(new(any)) != io.EOF) {
+		h.problemWriter.WriteError(ctx, w, bodyParseError{errors.New("invalid chat request")}, logger)
+		return
+	}
+	if body != nil && body.Course != nil {
+		var scope CourseContext
+		contextDecoder := json.NewDecoder(bytes.NewReader(body.Course))
+		contextDecoder.DisallowUnknownFields()
+		if err := contextDecoder.Decode(&scope); err != nil {
+			h.problemWriter.WriteError(ctx, w, bodyParseError{err}, logger)
+			return
+		}
+		h.courseChat(w, r, scope, true)
+		return
+	}
 	chatID, err := h.store.CreateChat(ctx, userID)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
-	handlerutil.WriteJSONResponse(w, http.StatusCreated, map[string]uuid.UUID{"chatID": chatID})
+	handlerutil.WriteJSONResponse(w, http.StatusCreated, map[string]uuid.UUID{"chatId": chatID})
 }
 
 func (h *Handler) GetChat(w http.ResponseWriter, r *http.Request) {
@@ -337,7 +371,7 @@ func writeSSEError(w http.ResponseWriter, flusher http.Flusher, streamErr error)
 	b, err := json.Marshal(AgentEvent{
 		Type:  AgentEventError,
 		Error: streamErr.Error(),
-		Code:  "stream_error",
+		Code:  streamCode(streamErr),
 	})
 	if err != nil {
 		return err
@@ -353,4 +387,57 @@ func writeSSEError(w http.ResponseWriter, flusher http.Flusher, streamErr error)
 	}
 	flusher.Flush()
 	return nil
+}
+
+func (e courseError) problem() problemutil.Problem {
+	status := http.StatusConflict
+	if e == serviceUnavailable || e == catalogUnavailable {
+		status = http.StatusServiceUnavailable
+	}
+	return problemutil.Problem{Status: status, Title: http.StatusText(status), Type: "urn:sciedu:problem:" + string(e), Detail: e.Error()}
+}
+func (h *Handler) ListPresets(w http.ResponseWriter, r *http.Request) {
+	items, err := h.store.Presets(r.Context())
+	if err != nil {
+		h.problemWriter.WriteError(r.Context(), w, err, h.logger)
+		return
+	}
+	handlerutil.WriteJSONResponse(w, http.StatusOK, map[string][]Preset{"items": items})
+}
+func (h *Handler) LookupCourseChat(w http.ResponseWriter, r *http.Request) {
+	var c CourseContext
+	for _, p := range []struct {
+		name string
+		id   *uuid.UUID
+	}{{"experimentId", &c.ExperimentID}, {"courseId", &c.CourseID}, {"pageId", &c.PageID}} {
+		id, err := handlerutil.ParseUUID(r.URL.Query().Get(p.name))
+		if err != nil {
+			h.problemWriter.WriteError(r.Context(), w, err, h.logger)
+			return
+		}
+		*p.id = id
+	}
+	h.courseChat(w, r, c, false)
+}
+func (h *Handler) courseChat(w http.ResponseWriter, r *http.Request, c CourseContext, create bool) {
+	ctx := r.Context()
+	user, ok := auth.UserIDFromContext(ctx)
+	if !ok {
+		h.problemWriter.WriteError(ctx, w, handlerutil.ErrUnauthorized, h.logger)
+		return
+	}
+	if !c.valid() {
+		h.problemWriter.WriteError(ctx, w, bodyParseError{errors.New("incomplete course context")}, h.logger)
+		return
+	}
+	id, created, err := h.store.CourseChat(ctx, user, c, create)
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, h.logger)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	handlerutil.WriteJSONResponse(w, status, map[string]*uuid.UUID{"chatId": id})
 }

@@ -62,6 +62,21 @@ type pageInput struct {
 	Presentation json.RawMessage `json:"presentation"`
 }
 
+// Required is a mandatory boolean, including false for text and media.
+func (b *blockInput) UnmarshalJSON(raw []byte) error {
+	type fields blockInput
+	var wire struct {
+		*fields
+		Required *bool `json:"required"`
+	}
+	wire.fields = (*fields)(b)
+	if !strictJSON(raw, &wire) || wire.Required == nil {
+		return ErrInvalidInput
+	}
+	b.Required = *wire.Required
+	return nil
+}
+
 type blockInput struct {
 	ID         uuid.UUID `json:"id"`
 	ResourceID uuid.UUID `json:"resourceId"`
@@ -470,7 +485,7 @@ func validateReadingGroup(n pageNodeLite, pageID uuid.UUID, registerBlockNode fu
 				return err
 			}
 		case "simulation":
-			// No block; simulation id whitelist is enforced at publish time.
+			// Simulation nodes have no backing block.
 		default:
 			return fmt.Errorf("%w: reading-group child kind %q not allowed on page %s", ErrInvalidTemplate, c.Kind, pageID)
 		}

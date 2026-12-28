@@ -1,14 +1,5 @@
 -- name: ListExperiments :many
-SELECT id,
-       created_by,
-       name,
-       description,
-       configuration,
-       status,
-       scheduled_start_at,
-       scheduled_end_at,
-       created_at,
-       updated_at
+SELECT *
 FROM experiments
 WHERE (sqlc.narg('status')::experiment_status IS NULL OR status = sqlc.narg('status')::experiment_status)
   AND (sqlc.narg('scheduled_from')::timestamptz IS NULL OR scheduled_end_at >= sqlc.narg('scheduled_from')::timestamptz)
@@ -88,6 +79,8 @@ RETURNING *;
 -- name: UpdateExperimentStatus :one
 UPDATE experiments
 SET status = sqlc.arg('status'),
+    first_activated_at = CASE WHEN sqlc.arg('status')::experiment_status = 'ACTIVE' AND activation_history_state = 'NEVER_ACTIVATED' THEN now() ELSE first_activated_at END,
+    activation_history_state = CASE WHEN sqlc.arg('status')::experiment_status = 'ACTIVE' THEN 'ACTIVATED'::experiment_activation_history_state ELSE activation_history_state END,
     updated_at = now()
 WHERE id = sqlc.arg('id')
 RETURNING *;
@@ -163,6 +156,7 @@ SELECT c.id,
        c.status,
        c.created_at,
        c.updated_at,
+       c.preset_selection, c.preset_id,
        ec.linked_at
 FROM experiment_courses ec
 JOIN courses c ON c.id = ec.course_id
@@ -267,6 +261,7 @@ SELECT c.id,
        c.status,
        c.created_at,
        c.updated_at,
+       c.preset_selection, c.preset_id,
        inserted.linked_at
 FROM inserted
 JOIN courses c ON c.id = inserted.course_id
@@ -276,3 +271,27 @@ ORDER BY c.id;
 DELETE FROM experiment_courses
 WHERE experiment_id = sqlc.arg('experiment_id')
   AND course_id = sqlc.arg('course_id');
+
+-- name: FreezeAssignedCourses :exec
+WITH locked AS MATERIALIZED (
+    SELECT c.id FROM courses c
+    JOIN experiment_courses ec ON ec.course_id = c.id
+    WHERE ec.experiment_id = $1 ORDER BY c.id FOR UPDATE OF c
+)
+UPDATE courses c SET usage_state = 'USED',
+    first_used_at = CASE WHEN c.usage_state = 'NEVER_USED' THEN now() ELSE c.first_used_at END
+FROM locked WHERE c.id = locked.id AND c.usage_state <> 'USED';
+
+-- name: ReplacementReplay :one
+SELECT request_hash, response_body FROM experiment_course_replacement_operations
+WHERE actor_id=$1 AND experiment_id=$2 AND original_course_id=$3 AND idempotency_key=$4 AND expires_at > now();
+
+-- name: SaveReplacement :exec
+INSERT INTO experiment_course_replacement_operations (actor_id,experiment_id,original_course_id,idempotency_key,request_hash,response_body)
+VALUES ($1,$2,$3,$4,$5,$6)
+ON CONFLICT (actor_id,experiment_id,original_course_id,idempotency_key) DO UPDATE
+SET request_hash=EXCLUDED.request_hash,response_body=EXCLUDED.response_body,created_at=now(),expires_at=EXCLUDED.expires_at
+WHERE experiment_course_replacement_operations.expires_at <= now();
+
+-- name: TryReplacementLock :one
+SELECT pg_try_advisory_xact_lock(hashtextextended(sqlc.arg(scope)::text, 0))::boolean;

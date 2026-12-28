@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/resourcecreate"
 
 	middlewareutil "github.com/NYCU-SDC/summer/pkg/middleware"
 	"github.com/google/uuid"
@@ -28,7 +29,15 @@ func newCourseHandler(repo *fakeRepository) *Handler {
 }
 
 func newCourseHandlerWithAuthorization(repo *fakeRepository, roles auth.RoleQuerier, access StudentCourseAccessChecker) *Handler {
-	return NewHandler(NewService(repo, roles, access, nil), nil, nil)
+	h := NewHandler(NewService(repo, roles, access, nil), nil, nil)
+	h.createCourse = func(ctx context.Context, _ resourcecreate.Scope, params CreateParams) (resourcecreate.Response, error) {
+		record, err := h.service.Create(ctx, params)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		return resourcecreate.Created(responseFor(record, nil))
+	}
+	return h
 }
 
 func handlerMux(handler *Handler) *http.ServeMux {
@@ -117,7 +126,9 @@ func TestHandlerCreateCourse(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			repo := &fakeRepository{createFn: tt.createFn}
 			recorder := httptest.NewRecorder()
-			handlerMux(newCourseHandler(repo)).ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/courses", strings.NewReader(tt.body)))
+			req := httptest.NewRequest(http.MethodPost, "/api/courses", strings.NewReader(tt.body))
+			req.Header.Set("Idempotency-Key", uuid.NewString())
+			handlerMux(newCourseHandler(repo)).ServeHTTP(recorder, req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New())))
 			assert.Equal(t, tt.wantCode, recorder.Code)
 			if tt.wantCode == http.StatusCreated {
 				var response courseResponse
@@ -267,7 +278,9 @@ func TestRegisterCourseRoutesAuthorization(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
-			authorizedMux(tt.roles).ServeHTTP(recorder, httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body)))
+			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			req.Header.Set("Idempotency-Key", uuid.NewString())
+			authorizedMux(tt.roles).ServeHTTP(recorder, req)
 			assert.Equal(t, tt.wantCode, recorder.Code)
 		})
 	}

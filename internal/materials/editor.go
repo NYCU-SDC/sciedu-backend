@@ -24,7 +24,7 @@ type EditorDocument struct {
 	Description       *string         `json:"description,omitempty"`
 	Status            string          `json:"status"`
 	Presentation      json.RawMessage `json:"presentation"`
-	Preset            presetState     `json:"preset"`
+	Preset            PresetState     `json:"preset"`
 	Pages             []editorPage    `json:"pages"`
 	Resources         resources       `json:"resources"`
 	Editable          bool            `json:"editable"`
@@ -39,7 +39,7 @@ type warning struct {
 	Message string `json:"message"`
 }
 
-type presetState struct {
+type PresetState struct {
 	Selection    string  `json:"selection"`
 	PresetID     *string `json:"presetId"`
 	Availability *string `json:"availability"`
@@ -152,7 +152,7 @@ func collectReferenceIDs(pages []ListPagesForDocumentRow, blocks []PageBlock) (c
 
 func assembleDocument(p documentParts) (EditorDocument, error) {
 	if len(p.header.Presentation) == 0 {
-		// Legacy course (no v2 presentation); projection is not implemented yet.
+		// Only assembled v2 snapshots reach this layer.
 		return EditorDocument{}, ErrUnsupportedVersion
 	}
 
@@ -219,6 +219,9 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 				}
 			}
 		}
+		if blocksByPage[pg.ID] == nil {
+			blocksByPage[pg.ID] = []editorBlock{}
+		}
 		pages = append(pages, editorPage{
 			ID:           pg.ID,
 			Title:        pg.Title,
@@ -235,7 +238,7 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 		return EditorDocument{}, err
 	}
 
-	editable, blockedReason := projectEditability(p.usage)
+	editable, blockedReason := ProjectEditability(p.usage)
 	doc := EditorDocument{
 		SchemaVersion:     2,
 		ID:                p.header.ID,
@@ -258,7 +261,7 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 	return doc, nil
 }
 
-func projectEditability(usage string) (bool, *string) {
+func ProjectEditability(usage string) (bool, *string) {
 	if usage == "NEVER_USED" {
 		return true, nil
 	}
@@ -333,8 +336,8 @@ func buildResources(
 	return resources{Texts: texts, Questions: questions, Media: media}, nil
 }
 
-func buildPresetState(selection string, presetID pgtype.Text) presetState {
-	ps := presetState{Selection: selection}
+func buildPresetState(selection string, presetID pgtype.Text) PresetState {
+	ps := PresetState{Selection: selection}
 	if selection == "SELECTED" && presetID.Valid {
 		id := presetID.String
 		ps.PresetID = &id
@@ -354,4 +357,34 @@ func rawOrNull(b []byte) json.RawMessage {
 		return json.RawMessage("null")
 	}
 	return json.RawMessage(b)
+}
+
+// Recheck documents written by older deployments before publishing or copying.
+// Hydration alone does not establish that every node targets the right block.
+func validateStoredDocument(parts documentParts) error {
+	editor, err := assembleDocument(parts)
+	if err != nil {
+		return err
+	}
+	in := documentInput{SchemaVersion: 2, Code: editor.Code, Title: editor.Title, Description: editor.Description, Presentation: editor.Presentation}
+	for _, pg := range editor.Pages {
+		page := pageInput{ID: pg.ID, Title: pg.Title, Presentation: pg.Presentation}
+		for _, b := range pg.Blocks {
+			page.Blocks = append(page.Blocks, blockInput{ID: b.ID, Type: b.Type, ResourceID: b.ResourceID, Required: b.Required})
+		}
+		in.Pages = append(in.Pages, page)
+	}
+	if err := validatePresentations(in); err != nil {
+		return err
+	}
+	normalized, err := validateAndNormalize(in, parts.header)
+	if err != nil {
+		return err
+	}
+	for _, q := range editor.Resources.Questions {
+		if normalized.questionTypes[q.ID] != q.Type {
+			return ErrInvalidInputType
+		}
+	}
+	return nil
 }

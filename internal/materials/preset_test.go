@@ -81,7 +81,7 @@ func TestApplyPresetAvailability(t *testing.T) {
 	id := "preset-x"
 
 	selected := func() *EditorDocument {
-		return &EditorDocument{Preset: presetState{Selection: "SELECTED", PresetID: &id}}
+		return &EditorDocument{Preset: PresetState{Selection: "SELECTED", PresetID: &id}}
 	}
 
 	t.Run("available", func(t *testing.T) {
@@ -103,7 +103,7 @@ func TestApplyPresetAvailability(t *testing.T) {
 		assert.Equal(t, "UNKNOWN", *d.Preset.Availability)
 	})
 	t.Run("unselected is untouched", func(t *testing.T) {
-		d := &EditorDocument{Preset: presetState{Selection: "UNSELECTED"}}
+		d := &EditorDocument{Preset: PresetState{Selection: "UNSELECTED"}}
 		serviceWithCatalog(fakeCatalog{available: true}).applyPresetAvailability(ctx, d)
 		assert.Nil(t, d.Preset.Availability)
 	})

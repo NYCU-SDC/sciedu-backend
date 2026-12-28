@@ -4,9 +4,7 @@ SELECT id FROM courses WHERE id = $1 FOR UPDATE;
 
 -- name: GetCourseDocumentHeader :one
 -- v2 header fields for the editor snapshot and write-path revision/editability checks.
-SELECT id, code, title, description, status, revision,
-       presentation, preset_selection, preset_id,
-       created_at, updated_at
+SELECT *
 FROM courses
 WHERE id = $1;
 
@@ -104,8 +102,7 @@ WHERE course_id = $1 AND id <> ALL($2::uuid[]);
 
 -- name: UpsertDocumentBlock :execrows
 -- INSERT path: WHERE EXISTS blocks a NEW block from pointing at a page in another course.
--- DO UPDATE path: WHERE EXISTS blocks moving an EXISTING block whose current page is in
--- another course. Same-course moves between pages stay legal (checked via current page_id).
+-- A block cannot move to another page, even in the same course.
 INSERT INTO page_blocks (id, page_id, content_id, question_id, display_order, required, updated_at)
 SELECT sqlc.arg(id)::uuid,
        sqlc.arg(page_id)::uuid,
@@ -125,10 +122,7 @@ SET page_id = EXCLUDED.page_id,
     display_order = EXCLUDED.display_order,
     required = EXCLUDED.required,
     updated_at = now()
-WHERE EXISTS (
-    SELECT 1 FROM pages
-    WHERE pages.id = page_blocks.page_id AND pages.course_id = sqlc.arg(course_id)
-);
+WHERE page_blocks.page_id=EXCLUDED.page_id;
 
 -- name: DeleteDocumentBlocksNotIn :exec
 -- Removes blocks omitted from the new snapshot across all of the course's pages.
@@ -166,36 +160,6 @@ INSERT INTO options (id, question_id, content, label) VALUES ($1, $2, $3, $4);
 -- Non-zero means the source had graded answers, which the copy deliberately drops.
 SELECT count(*) FROM correct_answers WHERE question_id = ANY($1::uuid[]);
 
--- name: ListCoursePageIDs :many
-SELECT id FROM pages WHERE course_id = $1;
-
--- name: ListCourseBlockIDs :many
-SELECT b.id FROM page_blocks b
-JOIN pages p ON p.id = b.page_id
-WHERE p.course_id = $1;
-
--- name: CountRetiredIDsInSet :one
--- How many of the given ids are already retired for this course (reuse guard).
-SELECT count(*) FROM course_retired_ids
-WHERE course_id = $1 AND retired_id = ANY($2::uuid[]);
-
--- name: CountForeignPageIDs :one
--- How many incoming page ids already belong to a different course (cross-course reuse guard).
-SELECT count(*) FROM pages
-WHERE course_id <> $1 AND id = ANY($2::uuid[]);
-
--- name: CountForeignBlockIDs :one
--- How many incoming block ids already live under a different course's page.
-SELECT count(*) FROM page_blocks b
-JOIN pages p ON p.id = b.page_id
-WHERE p.course_id <> $1 AND b.id = ANY($2::uuid[]);
-
--- name: RecordRetiredIDs :exec
--- Marks ids removed by a save as retired so they cannot be reused later.
-INSERT INTO course_retired_ids (course_id, retired_id)
-SELECT $1, unnest($2::uuid[])
-ON CONFLICT DO NOTHING;
-
 -- name: SetCourseStatus :one
 -- Optimistic-locked status transition + revision bump; no row = stale revision.
 UPDATE courses
@@ -203,10 +167,7 @@ SET status = $3,
     revision = revision + 1,
     updated_at = now()
 WHERE id = $1 AND revision = $2
-RETURNING revision;
-
--- name: DocumentUsage :one
-SELECT usage_state FROM course_resource_state WHERE course_id = $1;
+RETURNING *;
 
 -- name: DocumentImages :many
 SELECT * FROM material_images WHERE content_id = ANY($1::uuid[]);

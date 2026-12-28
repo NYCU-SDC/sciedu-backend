@@ -104,7 +104,7 @@ func TestServiceReadDocumentMissingCourseReturnsNotFound(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNotFound)
 }
 
-func TestServiceReadDocumentLegacyCourseUnsupported(t *testing.T) {
+func TestServiceReadDocumentEmptyDraftProjection(t *testing.T) {
 	pool := newMaterialsIntegrationPool(t)
 	service := NewService(NewStore(pool), nil)
 
@@ -117,6 +117,8 @@ func TestServiceReadDocumentLegacyCourseUnsupported(t *testing.T) {
 		pool.Exec(context.Background(), "DELETE FROM courses WHERE id = $1", legacyID)
 	})
 
-	_, err := service.ReadDocument(t.Context(), legacyID)
-	assert.ErrorIs(t, err, ErrUnsupportedVersion)
+	doc, err := service.ReadDocument(t.Context(), legacyID)
+	require.NoError(t, err)
+	assert.Empty(t, doc.Pages)
+	assert.Contains(t, string(doc.Presentation), "general")
 }

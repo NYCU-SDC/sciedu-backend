@@ -92,7 +92,7 @@ func (f saveFixture) body(expectedRevision int64) string {
 	        {"id": %q, "type": "QUESTION", "resourceId": %q, "required": true}
 	      ],
 	      "presentation": {
-	        "version": 2, "contextTextIds": [],
+	        "version": 2, "stage":null, "notice":null, "mentalSet":null, "chatEnabled":false, "chatOverride":null, "contextTextIds": [],
 	        "layout": {"reading":"stacked","questions":"column"},
 	        "nodes": [
 	          {"id": %q, "kind":"reading-group","children":[{"id":%q,"kind":"text","blockId":%q,"format":"markdown"}]},
@@ -192,4 +192,32 @@ func TestServiceSaveDocumentKeyReused(t *testing.T) {
 	// Same key, different body (expectedRevision differs) is a reuse conflict.
 	_, err = service.SaveDocument(t.Context(), f.saveInput(t, f.body(2), key))
 	assert.ErrorIs(t, err, ErrIdempotencyKeyReused)
+}
+
+func TestDocumentIdentityOwnership(t *testing.T) {
+	pool := newMaterialsIntegrationPool(t)
+	svc := NewService(NewStore(pool), nil)
+	f := seedSaveFixture(t, pool)
+	other := seedSaveFixture(t, pool)
+	save := func(f saveFixture, rev int64) error {
+		_, err := svc.SaveDocument(t.Context(), f.saveInput(t, f.body(rev), uuid.New()))
+		return err
+	}
+	require.NoError(t, save(f, 1))
+	stolen := other
+	stolen.textNode = f.textNode
+	require.ErrorIs(t, save(stolen, 1), ErrInvalidInput)
+	require.NoError(t, save(other, 1))
+	moved := f
+	moved.pageID = uuid.New()
+	moved.rgNode, moved.textNode, moved.qNode = uuid.New(), uuid.New(), uuid.New()
+	require.ErrorIs(t, save(moved, 2), ErrInvalidInput)
+	changed := f
+	changed.textNode = uuid.New()
+	require.NoError(t, save(changed, 2))
+	require.ErrorIs(t, save(f, 3), ErrInvalidInput)
+	current, err := svc.ReadDocument(t.Context(), f.courseID)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, current.Revision)
+	require.Contains(t, string(current.Pages[0].Presentation), changed.textNode.String())
 }

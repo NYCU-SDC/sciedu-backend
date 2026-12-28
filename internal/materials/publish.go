@@ -33,15 +33,16 @@ type SetStatusInput struct {
 
 // CourseWriteResult body for the status endpoint.
 type courseWriteResult struct {
-	ID          uuid.UUID `json:"id"`
-	Code        string    `json:"code"`
-	Title       string    `json:"title"`
-	Description *string   `json:"description,omitempty"`
-	Status      string    `json:"status"`
-	Revision    int64     `json:"revision"`
-	Warnings    []warning `json:"warnings,omitempty"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	ID           uuid.UUID       `json:"id"`
+	Code         string          `json:"code"`
+	Title        string          `json:"title"`
+	Description  *string         `json:"description,omitempty"`
+	Status       string          `json:"status"`
+	Revision     int64           `json:"revision"`
+	Presentation json.RawMessage `json:"presentation"`
+	Warnings     []warning       `json:"warnings,omitempty"`
+	CreatedAt    time.Time       `json:"createdAt"`
+	UpdatedAt    time.Time       `json:"updatedAt"`
 }
 
 // IsNativeV2 lets the status handler route v2 vs legacy (ErrNotFound if missing).
@@ -90,23 +91,42 @@ func (s *Service) runSetStatus(ctx context.Context, in SetStatusInput, recordID 
 		return SaveResult{}, fmt.Errorf("%w: status must be DRAFT, PUBLISHED or ARCHIVED", ErrInvalidInput)
 	}
 
+	var warnings []warning
+	if target == CourseStatusPUBLISHED {
+		header, err := s.store.CourseDocumentHeader(ctx, in.CourseID)
+		if err != nil {
+			return SaveResult{}, err
+		}
+		if header.Revision != in.ExpectedRevision {
+			return SaveResult{}, ErrRevisionConflict
+		}
+		warnings, err = s.checkPreset(ctx, normalizedDoc{presetSelection: header.PresetSelection, presetID: pgTextPtr(header.PresetID)})
+		if err != nil {
+			return SaveResult{}, err
+		}
+	}
 	validate := func(parts documentParts) ([]warning, error) {
 		if target != CourseStatusPUBLISHED {
 			return nil, nil // only publishing runs the completeness gate
 		}
-		return validatePublish(parts)
+		if err := validateStoredDocument(parts); err != nil {
+			return nil, err
+		}
+		checks, err := validatePublish(parts)
+		return append(checks, warnings...), err
 	}
 
 	return s.store.SetStatus(ctx, in.CourseID, in.ExpectedRevision, recordID, target, validate, func(header Course, warnings []warning) (int32, []byte, error) {
 		result := courseWriteResult{
-			ID:        header.ID,
-			Code:      header.Code,
-			Title:     header.Title,
-			Status:    string(header.Status),
-			Revision:  header.Revision,
-			Warnings:  warnings,
-			CreatedAt: header.CreatedAt.Time,
-			UpdatedAt: header.UpdatedAt.Time,
+			ID:           header.ID,
+			Presentation: header.Presentation,
+			Code:         header.Code,
+			Title:        header.Title,
+			Status:       string(header.Status),
+			Revision:     header.Revision,
+			Warnings:     warnings,
+			CreatedAt:    header.CreatedAt.Time,
+			UpdatedAt:    header.UpdatedAt.Time,
 		}
 		if header.Description.Valid {
 			result.Description = &header.Description.String

@@ -155,3 +155,55 @@ func receiveErr(t *testing.T, errs <-chan error) error {
 		return nil
 	}
 }
+
+func TestCoursePresetCatalog(t *testing.T) {
+	for _, tt := range []struct {
+		name, body string
+		status     int
+		ok         bool
+	}{
+		{"builtin and custom", `[{"name":"a","description":"A","builtin":true},{"name":"b","description":"B","builtin":false}]`, 200, true},
+		{"empty", `[]`, 200, true}, {"missing description", `[{"name":"a"}]`, 200, false}, {"upstream failure", `[]`, 503, false}, {"null", `null`, 200, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/admin/presets" || r.Header.Get("Authorization") != "Bearer test" {
+					t.Error("incorrect catalog request")
+				}
+				w.WriteHeader(tt.status)
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			defer server.Close()
+			items, err := NewProvider(server.URL, server.Client(), http.Header{"Authorization": {"Bearer test"}}).Presets(t.Context())
+			if !tt.ok {
+				require.ErrorIs(t, err, catalogUnavailable)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, items)
+			if tt.body != "[]" {
+				require.Equal(t, []Preset{{ID: "a", Description: "A"}, {ID: "b", Description: "B"}}, items)
+			}
+		})
+	}
+}
+func TestCourseGenerationErrorCode(t *testing.T) {
+	for _, tt := range []struct {
+		name, body string
+		status     int
+		bound      bool
+		code       string
+	}{
+		{"removed", `{"code":"PRESET_NOT_FOUND"}`, 400, true, string(presetUnavailable)},
+		{"text only", `{"detail":"Unknown preset"}`, 400, true, "stream_error"},
+		{"timeout", "", 504, true, string(serviceUnavailable)},
+		{"general", `{"code":"PRESET_NOT_FOUND"}`, 400, false, "stream_error"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tt.status); _, _ = fmt.Fprint(w, tt.body) }))
+			defer server.Close()
+			_, errs := NewProvider(server.URL, server.Client(), nil).Stream(t.Context(), AgentsRequest{CourseBound: tt.bound})
+			require.Equal(t, tt.code, streamCode(receiveErr(t, errs)))
+		})
+	}
+}

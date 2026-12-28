@@ -43,9 +43,3 @@ CREATE TABLE media_resource_lifecycle (
     orphaned_at timestamptz NOT NULL,
     retired_at timestamptz
 );
-CREATE TABLE course_resource_state (
-    course_id uuid PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
-    revision bigint NOT NULL DEFAULT 1,
-    schema_version integer NOT NULL DEFAULT 1,
-    usage_state text NOT NULL DEFAULT 'NEVER_USED'
-);

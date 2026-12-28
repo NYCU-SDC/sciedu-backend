@@ -16,6 +16,7 @@ services:
       - PORT=8080
       - BASE_URL=https://stage.sciedu.sdc.nycu.club
       - DATABASE_URL=postgres://postgres:password@postgres:5432/sciedu?sslmode=disable
+      - LLM_SERVICE_TOKEN
       - LLM_URL=https://llm.stage.sciedu.sdc.nycu.club
       - MIGRATION_SOURCE=file:///app/migrations
       - GOOGLE_OAUTH_CLIENT_ID

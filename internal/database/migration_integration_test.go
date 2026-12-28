@@ -38,14 +38,14 @@ func TestCourseExperimentMigrationRelationship(t *testing.T) {
 	})
 
 	require.NoError(t, databaseutil.MigrationUp(sourceURL, databaseURL, logger))
-	assertMigrationVersion(t, databaseURL, 14)
+	assertMigrationVersion(t, databaseURL, 33)
 	assertCourseExperimentForeignKey(t, databaseURL)
 
 	require.NoError(t, databaseutil.MigrationDown(sourceURL, databaseURL, logger))
 	assertDomainTablesAbsent(t, databaseURL)
 
 	require.NoError(t, databaseutil.MigrationUp(sourceURL, databaseURL, logger))
-	assertMigrationVersion(t, databaseURL, 14)
+	assertMigrationVersion(t, databaseURL, 33)
 	assertCourseForeignKeyDefinition(t, databaseURL)
 }
 
@@ -138,7 +138,7 @@ func assertDomainTablesAbsent(t *testing.T, databaseURL string) {
 
 	pool := newMigrationPool(t, databaseURL)
 	defer pool.Close()
-	for _, table := range []string{"courses", "pages", "page_blocks", "experiments", "experiment_courses"} {
+	for _, table := range []string{"courses", "pages", "page_blocks", "experiments", "experiment_courses", "document_identity", "course_chat_bindings", "idempotency_records"} {
 		var relation *string
 		require.NoError(t, pool.QueryRow(t.Context(), "SELECT to_regclass($1)", "public."+table).Scan(&relation))
 		assert.Nil(t, relation, "%s should be removed by migration down", table)

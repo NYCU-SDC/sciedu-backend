@@ -17,6 +17,7 @@ import (
 )
 
 type fakeRepository struct {
+	ReplacementJournal
 	listFn                func(ctx context.Context, params ListParams) ([]Record, error)
 	countFn               func(ctx context.Context, filter ListFilter) (int64, error)
 	createFn              func(ctx context.Context, params CreateParams) (Record, error)

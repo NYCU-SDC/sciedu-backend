@@ -1,6 +1,7 @@
 package materials
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,7 +89,7 @@ func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
-	if err != nil {
+	if err != nil || len(r.Header.Values("Idempotency-Key")) != 1 {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", ErrInvalidInput), logger)
 		return
 	}
@@ -104,11 +105,19 @@ func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req saveRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(raw) || decoder.Decode(&req) != nil || req.ExpectedRevision < 1 || req.Document.Pages == nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: malformed request body", ErrInvalidInput), logger)
 		return
 	}
 
+	for _, pg := range req.Document.Pages {
+		if pg.Blocks == nil {
+			h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: blocks must be an array", ErrInvalidInput), logger)
+			return
+		}
+	}
 	result, err := h.service.SaveDocument(ctx, SaveInput{
 		CourseID:       id,
 		ActorID:        actorID,
@@ -145,7 +154,7 @@ func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
-	if err != nil {
+	if err != nil || len(r.Header.Values("Idempotency-Key")) != 1 {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", ErrInvalidInput), logger)
 		return
 	}
@@ -156,7 +165,9 @@ func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req copyRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(raw) || decoder.Decode(&req) != nil || req.ExpectedSourceRevision < 1 {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: malformed request body", ErrInvalidInput), logger)
 		return
 	}
