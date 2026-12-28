@@ -59,3 +59,7 @@ FROM unnest(sqlc.arg(page_ids)::uuid[]) WITH ORDINALITY AS data(id, ord)
 WHERE pages.id = data.id
   AND pages.course_id = sqlc.arg(course_id)
 RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.presentation, pages.created_at, pages.updated_at;
+
+-- name: LegacyCourseEditable :one
+-- The caller already holds the course lock. Missing history is not proof of editability.
+SELECT EXISTS (SELECT 1 FROM course_resource_state WHERE course_id = $1 AND usage_state = 'NEVER_USED');

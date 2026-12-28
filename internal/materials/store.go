@@ -80,6 +80,9 @@ func (s *Store) BumpCourseRevision(ctx context.Context, id uuid.UUID, expectedRe
 
 // ClaimIdempotencyKey returns claimed=false with the existing record on a duplicate scope+key.
 func (s *Store) ClaimIdempotencyKey(ctx context.Context, params InsertIdempotencyRecordParams) (record IdempotencyRecord, claimed bool, err error) {
+	if params.PendingContentIds == nil {
+		params.PendingContentIds = []uuid.UUID{}
+	}
 	record, err = s.queries.InsertIdempotencyRecord(ctx, params)
 	if err == nil {
 		return record, true, nil
@@ -142,7 +145,25 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		return SaveResult{}, err
 	}
 
-	if err := verifyResources(ctx, q, doc); err != nil {
+	usage, err := q.DocumentUsage(ctx, courseID)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if usage != "NEVER_USED" {
+		return SaveResult{}, ErrCourseNotEditable
+	}
+	header, err := q.GetCourseDocumentHeader(ctx, courseID)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if header.Revision != expectedRevision {
+		return SaveResult{}, ErrRevisionConflict
+	}
+	ids := append(append([]uuid.UUID{}, doc.textResourceIDs...), doc.mediaResource...)
+	if _, err := q.LockDocumentContents(ctx, LockDocumentContentsParams{CourseID: courseID, Ids: ids}); err != nil {
+		return SaveResult{}, err
+	}
+	if err := verifyResources(ctx, q, recordID, doc); err != nil {
 		return SaveResult{}, err
 	}
 
@@ -537,33 +558,41 @@ func (s *Store) copyQuestions(ctx context.Context, q *Queries, questionMap map[u
 }
 
 // verifyResources rejects blocks whose resourceId is missing or the wrong content type.
-func verifyResources(ctx context.Context, q *Queries, doc normalizedDoc) error {
-	if err := checkContentType(ctx, q, doc.textResourceIDs, "TEXT"); err != nil {
+func verifyResources(ctx context.Context, q *Queries, recordID uuid.UUID, doc normalizedDoc) error {
+	if err := checkContentType(ctx, q, recordID, doc.textResourceIDs, "TEXT"); err != nil {
 		return err
 	}
-	if err := checkContentType(ctx, q, doc.mediaResource, "MEDIA"); err != nil {
+	if err := checkContentType(ctx, q, recordID, doc.mediaResource, "MEDIA"); err != nil {
 		return err
 	}
-	ids := dedupeUUIDs(doc.questionIDs)
+	ids := make([]uuid.UUID, 0, len(doc.questionTypes))
+	for id := range doc.questionTypes {
+		ids = append(ids, id)
+	}
 	if len(ids) == 0 {
 		return nil
 	}
-	n, err := q.CountQuestionsByIDs(ctx, ids)
+	locked, err := q.LockDocumentQuestions(ctx, ids)
 	if err != nil {
 		return err
 	}
-	if int(n) != len(ids) {
+	if len(locked) != len(ids) {
 		return fmt.Errorf("%w: one or more question resources do not exist", ErrInvalidReference)
+	}
+	for _, question := range locked {
+		if doc.questionTypes[question.ID] != question.Type {
+			return fmt.Errorf("%w: input does not match question %s", ErrInvalidInputType, question.ID)
+		}
 	}
 	return nil
 }
 
-func checkContentType(ctx context.Context, q *Queries, raw []uuid.UUID, kind string) error {
+func checkContentType(ctx context.Context, q *Queries, recordID uuid.UUID, raw []uuid.UUID, kind string) error {
 	ids := dedupeUUIDs(raw)
 	if len(ids) == 0 {
 		return nil
 	}
-	n, err := q.CountContentsByIDsAndType(ctx, CountContentsByIDsAndTypeParams{Column1: ids, Type: kind})
+	n, err := q.CountContentsByIDsAndType(ctx, CountContentsByIDsAndTypeParams{Ids: ids, Kind: kind, RecordID: recordID})
 	if err != nil {
 		return err
 	}
@@ -571,6 +600,18 @@ func checkContentType(ctx context.Context, q *Queries, raw []uuid.UUID, kind str
 		return fmt.Errorf("%w: one or more %s resources do not exist", ErrInvalidReference, kind)
 	}
 	return nil
+}
+
+func (s *Store) snapshot(ctx context.Context, courseID uuid.UUID) (documentParts, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return documentParts{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
+		return documentParts{}, err
+	}
+	return readParts(ctx, s.queries.WithTx(tx), courseID)
 }
 
 func readParts(ctx context.Context, q *Queries, courseID uuid.UUID) (documentParts, error) {
@@ -606,7 +647,17 @@ func readParts(ctx context.Context, q *Queries, courseID uuid.UUID) (documentPar
 			return documentParts{}, err
 		}
 	}
+	usage, err := q.DocumentUsage(ctx, courseID)
+	if err != nil {
+		return documentParts{}, err
+	}
+	media, err := documentMedia(ctx, q, contents)
+	if err != nil {
+		return documentParts{}, err
+	}
 	return documentParts{
+		usage:    usage,
+		media:    media,
 		header:   header,
 		pages:    pages,
 		blocks:   blocks,

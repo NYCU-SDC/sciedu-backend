@@ -32,10 +32,12 @@ func (q *Queries) ReviseQuestionCourses(ctx context.Context, id uuid.UUID, locke
 	err := q.db.QueryRow(ctx, `
 		SELECT COALESCE(bool_or(
 			NOT (p.course_id = ANY($2::uuid[]))
+			OR c.presentation IS NOT NULL
 			OR s.schema_version IS DISTINCT FROM 1
 			OR s.usage_state IS DISTINCT FROM 'NEVER_USED'
 		), false), COALESCE(bool_or(s.usage_state IN ('USED', 'UNKNOWN')), false)
 			FROM pages p JOIN page_blocks b ON b.page_id = p.id
+			JOIN courses c ON c.id = p.course_id
 			LEFT JOIN course_resource_state s ON s.course_id = p.course_id
 			WHERE b.question_id = $1`, id, locked).Scan(&blocked, &protected)
 	if err != nil {
@@ -51,10 +53,10 @@ func (q *Queries) ReviseQuestionCourses(ctx context.Context, id uuid.UUID, locke
 		return nil
 	}
 	_, err = q.db.Exec(ctx, `
-		UPDATE course_resource_state s SET revision = revision + 1
-		WHERE s.course_id = ANY($2::uuid[]) AND EXISTS (
+		UPDATE courses s SET revision = revision + 1, updated_at = now()
+		WHERE s.id = ANY($2::uuid[]) AND EXISTS (
 			SELECT 1 FROM pages p JOIN page_blocks b ON b.page_id = p.id
-			WHERE p.course_id = s.course_id AND b.question_id = $1
+			WHERE p.course_id = s.id AND b.question_id = $1
 		)`, id, locked)
 	return err
 }

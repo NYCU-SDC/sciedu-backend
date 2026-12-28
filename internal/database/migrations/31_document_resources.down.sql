@@ -1,0 +1,11 @@
+DROP TRIGGER IF EXISTS lock_block_text ON page_blocks;
+DROP FUNCTION IF EXISTS lock_block_text();
+DROP TRIGGER track_block_text_reference ON page_blocks;
+DROP TRIGGER track_context_reference ON page_context_texts;
+DROP FUNCTION track_text_reference();
+DROP TRIGGER sync_page_context_texts ON pages;
+DROP FUNCTION sync_page_context_texts();
+DROP TRIGGER lock_pending_contents ON idempotency_records;
+DROP FUNCTION lock_pending_contents();
+ALTER TABLE idempotency_records DROP COLUMN pending_content_ids;
+DROP TABLE page_context_texts;

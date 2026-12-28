@@ -20,21 +20,21 @@ RETURNING id, revision;
 
 -- name: InsertIdempotencyRecord :one
 -- Claims a key; a unique violation means it is already in use (caller reads the record).
-INSERT INTO idempotency_records (actor_id, method, path, idempotency_key, request_fingerprint)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO idempotency_records (actor_id, method, path, idempotency_key, request_fingerprint, pending_content_ids)
+VALUES ($1, $2, $3, $4, $5, $6)
 RETURNING id, actor_id, method, path, idempotency_key, request_fingerprint,
-          status, response_status, response_body, created_at, updated_at;
+          status, response_status, response_body, created_at, updated_at, pending_content_ids;
 
 -- name: GetIdempotencyRecord :one
 SELECT id, actor_id, method, path, idempotency_key, request_fingerprint,
-       status, response_status, response_body, created_at, updated_at
+       status, response_status, response_body, created_at, updated_at, pending_content_ids
 FROM idempotency_records
 WHERE actor_id = $1 AND method = $2 AND path = $3 AND idempotency_key = $4;
 
 -- name: CompleteIdempotencyRecord :one
 -- Stores the final response so a later same-key request replays it.
 UPDATE idempotency_records
-SET status = 'COMPLETED',
+SET status = 'COMPLETED', pending_content_ids = '{}',
     response_status = $2,
     response_body = $3,
     updated_at = now()
@@ -138,12 +138,12 @@ WHERE page_id IN (SELECT id FROM pages WHERE course_id = $1)
 
 -- name: CountContentsByIDsAndType :one
 -- Existence + type guard for referenced TEXT/MEDIA resources.
-SELECT count(*) FROM contents
-WHERE id = ANY($1::uuid[]) AND type = $2;
-
--- name: CountQuestionsByIDs :one
-SELECT count(*) FROM questions
-WHERE id = ANY($1::uuid[]);
+SELECT count(*) FROM contents c
+WHERE c.id = ANY(sqlc.arg(ids)::uuid[]) AND c.type = sqlc.arg(kind)
+AND NOT EXISTS (SELECT 1 FROM media_resource_lifecycle l WHERE l.content_id = c.id AND l.retired_at IS NOT NULL)
+AND (c.legacy_shared OR c.creator_id = (SELECT actor_id FROM idempotency_records r WHERE r.id = sqlc.arg(record_id))
+    OR EXISTS (SELECT 1 FROM page_blocks b WHERE b.content_id = c.id)
+    OR EXISTS (SELECT 1 FROM page_context_texts t WHERE t.text_content_id = c.id));
 
 -- name: DeleteIdempotencyRecord :exec
 -- Releases an in-progress claim when the owning request fails, so a retry can reclaim it.
@@ -204,3 +204,21 @@ SET status = $3,
     updated_at = now()
 WHERE id = $1 AND revision = $2
 RETURNING revision;
+
+-- name: DocumentUsage :one
+SELECT usage_state FROM course_resource_state WHERE course_id = $1;
+
+-- name: DocumentImages :many
+SELECT * FROM material_images WHERE content_id = ANY($1::uuid[]);
+
+-- name: LockDocumentContents :many
+-- Lock incoming and removed resources together, before any page triggers run.
+SELECT c.id FROM contents c
+WHERE c.id = ANY(sqlc.arg(ids)::uuid[]) OR c.id IN (
+    SELECT b.content_id FROM page_blocks b JOIN pages p ON p.id = b.page_id WHERE p.course_id = sqlc.arg(course_id)
+    UNION ALL
+    SELECT t.text_content_id FROM page_context_texts t JOIN pages p ON p.id = t.page_id WHERE p.course_id = sqlc.arg(course_id)
+) ORDER BY c.id FOR UPDATE;
+
+-- name: LockDocumentQuestions :many
+SELECT id, type FROM questions WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE;

@@ -174,18 +174,17 @@ func TestManagedMediaRemovalPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, data, remaining)
 
-	// Use the actual collector path with a known-empty operation relation in
-	// this isolated test. Production has no authoritative dependency wired.
+	// An unavailable mount must never turn into a successful deletion.
 	third := upload()
-	opTable := pgx.Identifier{"managed_ops_" + uuid.NewString()}.Sanitize()
-	_, err = pool.Exec(ctx, "CREATE TABLE "+opTable+" (id uuid, kind text)")
-	require.NoError(t, err)
-	defer func() { _, _ = pool.Exec(context.Background(), "DROP TABLE "+opTable) }()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	cutoff := now.Add(-orphanRetention)
 	_, err = pool.Exec(ctx, "INSERT INTO media_resource_lifecycle(content_id,orphaned_at) VALUES($1,$2)", third.ID, cutoff)
 	require.NoError(t, err)
-	lifecycle := NewResourceLifecycle(pool, q, postgresLifecycleFixture{opTable})
+	lifecycle := NewResourceLifecycle(pool, q, DocumentReferences{})
+	require.NoError(t, os.Rename(defaultUploadDir, "offline"))
+	require.Error(t, lifecycle.collectOrphan(ctx, third.ID, now, cutoff, nil))
+	require.NoError(t, os.Rename("offline", defaultUploadDir))
+	require.FileExists(t, third.Content)
 	require.NoError(t, lifecycle.collectOrphan(ctx, third.ID, now, cutoff, nil))
 	require.NoFileExists(t, third.Content)
 	_, err = q.GetMediaContent(ctx, third.ID)

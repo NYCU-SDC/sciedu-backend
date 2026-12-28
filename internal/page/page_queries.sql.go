@@ -106,6 +106,18 @@ func (q *Queries) GetPageByID(ctx context.Context, id uuid.UUID) (Page, error) {
 	return i, err
 }
 
+const legacyCourseEditable = `-- name: LegacyCourseEditable :one
+SELECT EXISTS (SELECT 1 FROM course_resource_state WHERE course_id = $1 AND usage_state = 'NEVER_USED')
+`
+
+// The caller already holds the course lock. Missing history is not proof of editability.
+func (q *Queries) LegacyCourseEditable(ctx context.Context, courseID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, legacyCourseEditable, courseID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listPagesByCourse = `-- name: ListPagesByCourse :many
 SELECT id, course_id, title, display_order, presentation, created_at, updated_at
 FROM pages

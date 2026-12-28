@@ -35,8 +35,7 @@ func Problem(err error) problemutil.Problem {
 	var kind string
 	switch {
 	case errors.Is(err, errAcquireTimeout):
-		return problemutil.Problem{Title: "Service Unavailable", Status: http.StatusServiceUnavailable,
-			Type: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503", Detail: errAcquireTimeout.Error()}
+		return problemutil.NewInternalServerProblem(errAcquireTimeout.Error())
 	case errors.Is(err, errInvalidKey):
 		return problemutil.NewValidateProblem(err.Error())
 	case errors.Is(err, errKeyReused):

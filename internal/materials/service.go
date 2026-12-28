@@ -26,41 +26,11 @@ func NewService(store *Store, logger *zap.Logger) *Service {
 
 // ReadDocument builds the EditorDocument for a native v2 course (legacy → ErrUnsupportedVersion).
 func (s *Service) ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error) {
-	header, err := s.store.CourseDocumentHeader(ctx, courseID)
+	parts, err := s.store.snapshot(ctx, courseID)
 	if err != nil {
 		return EditorDocument{}, err
 	}
-	pages, err := s.store.PagesForDocument(ctx, courseID)
-	if err != nil {
-		return EditorDocument{}, err
-	}
-	blocks, err := s.store.BlocksForDocument(ctx, courseID)
-	if err != nil {
-		return EditorDocument{}, err
-	}
-
-	contentIDs, questionIDs := collectReferenceIDs(pages, blocks)
-	contents, err := s.store.ContentsByIDs(ctx, contentIDs)
-	if err != nil {
-		return EditorDocument{}, err
-	}
-	questions, err := s.store.QuestionsByIDs(ctx, questionIDs)
-	if err != nil {
-		return EditorDocument{}, err
-	}
-	options, err := s.store.OptionsByQuestionIDs(ctx, questionIDs)
-	if err != nil {
-		return EditorDocument{}, err
-	}
-
-	doc, err := assembleDocument(documentParts{
-		header:   header,
-		pages:    pages,
-		blocks:   blocks,
-		contents: contents,
-		question: questions,
-		options:  options,
-	})
+	doc, err := assembleDocument(parts)
 	if err != nil {
 		return EditorDocument{}, err
 	}
@@ -117,6 +87,7 @@ func (s *Service) SaveDocument(ctx context.Context, in SaveInput) (SaveResult, e
 		Path:               in.Path,
 		IdempotencyKey:     in.IdempotencyKey,
 		RequestFingerprint: fingerprint,
+		PendingContentIds:  pendingContentIDs(in.Request.Document),
 	})
 	if err != nil {
 		return SaveResult{}, err
@@ -147,10 +118,6 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	if err != nil {
 		return SaveResult{}, err
 	}
-	if editable, _ := projectEditability(header); !editable {
-		return SaveResult{}, ErrCourseNotEditable
-	}
-
 	doc, err := validateAndNormalize(in.Request.Document, header)
 	if err != nil {
 		return SaveResult{}, err
@@ -167,6 +134,11 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	availability := s.presetAvailability(ctx, doc.presetSelection, doc.presetID)
 
 	return s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, recordID, doc, func(parts documentParts) (int32, []byte, error) {
+		if parts.header.Status == CourseStatusPUBLISHED {
+			if _, err := validatePublish(parts); err != nil {
+				return 0, nil, err
+			}
+		}
 		editorDoc, err := assembleDocument(parts)
 		if err != nil {
 			return 0, nil, err

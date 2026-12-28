@@ -733,6 +733,9 @@ func TestStreamMedia(t *testing.T) {
 			wantStatus: http.StatusOK,
 			assertBody: func(t *testing.T, rec *httptest.ResponseRecorder) {
 				t.Helper()
+				if rec.Header().Get("Content-Type") != "application/octet-stream" || !strings.HasPrefix(rec.Header().Get("Content-Disposition"), "attachment") || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+					t.Fatalf("unexpected headers %v", rec.Header())
+				}
 				if rec.Body.String() != "abc" {
 					t.Fatalf("unexpected streamed body: %q", rec.Body.String())
 				}
@@ -753,6 +756,23 @@ func TestStreamMedia(t *testing.T) {
 			}
 			if tt.assertBody != nil {
 				tt.assertBody(t, rec)
+			}
+		})
+	}
+}
+
+func TestContentDeleteConflictContract(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kind string
+	}{{errContentPending, "REQUEST_IN_PROGRESS"}, {errContentReferenced, "EDITOR_DOCUMENT_REQUIRED"}, {errContentDeletionUnverified, "COURSE_NOT_EDITABLE"}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			svc := &fakeHandlerService{deleteContentFn: func(context.Context, uuid.UUID) error { return tc.err }}
+			rec := httptest.NewRecorder()
+			newContentTestMux(svc).ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/content/"+uuid.NewString(), nil))
+			var problem struct{ Type string }
+			if rec.Code != 409 || rec.Header().Get("Content-Type") != "application/problem+json" || json.Unmarshal(rec.Body.Bytes(), &problem) != nil || problem.Type != "urn:sciedu:problem:"+tc.kind {
+				t.Fatalf("unexpected conflict %d %s", rec.Code, rec.Body.String())
 			}
 		})
 	}

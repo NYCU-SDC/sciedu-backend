@@ -104,7 +104,7 @@ func recoverUploads(ctx context.Context, db uploadTransactions, root string, now
 			continue
 		}
 		marker := filepath.Join(entry.Name(), committedUploadMarker)
-		if _, err := uploads.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		if _, err := uploads.Lstat(marker); !errors.Is(err, os.ErrNotExist) && !markerOnly(uploads, entry.Name()) {
 			continue
 		}
 		err = pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -123,10 +123,11 @@ func recoverUploads(ctx context.Context, db uploadTransactions, root string, now
 				return nil
 			}
 			_, err = uploads.Lstat(marker)
-			if err == nil {
+			marked := err == nil
+			if marked && !markerOnly(uploads, entry.Name()) {
 				return nil
 			}
-			if !errors.Is(err, os.ErrNotExist) {
+			if !marked && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 			// The upload and its replay commit atomically with this row. The
@@ -139,6 +140,17 @@ func recoverUploads(ctx context.Context, db uploadTransactions, root string, now
 			referenced, err := New(tx).HasMediaUploadReference(ctx, prefix, toStoredPath(abs)+"/")
 			if err != nil {
 				return err
+			}
+			if marked {
+				// Only remove the known marker and an empty directory. Retain
+				// committed payloads and any entries that changed during the scan.
+				if referenced {
+					return nil
+				}
+				if err := uploads.Remove(marker); err != nil {
+					return err
+				}
+				return uploads.Remove(entry.Name())
 			}
 			if referenced {
 				f, err := uploads.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -162,4 +174,20 @@ func markUploadCommitted(dir string) error {
 		return fmt.Errorf("mark committed media upload: %w", err)
 	}
 	return file.Close()
+}
+
+// The collector unlinks a file before committing its row deletion. A marker
+// alone is eligible only after recovery also rechecks the DB under the lock.
+func markerOnly(uploads *os.Root, name string) bool {
+	dir, err := openExistingUploadDirectory(uploads, name)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = dir.Close() }()
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil || len(entries) != 1 || entries[0].Name() != committedUploadMarker {
+		return false
+	}
+	info, err := dir.Lstat(committedUploadMarker)
+	return err == nil && info.Mode().IsRegular() && info.Size() == 0
 }

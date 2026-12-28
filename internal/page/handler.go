@@ -105,6 +105,8 @@ func NewHandler(pageService PageHandlerService, blockService BlockHandlerService
 			switch {
 			case errors.Is(err, errInvalidPagePayload), errors.Is(err, errInvalidBlockPayload):
 				return problemutil.NewValidateProblem(err.Error())
+			case errors.Is(err, errCourseNotEditable):
+				return problemutil.Problem{Title: "Course Not Editable", Status: http.StatusConflict, Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: err.Error()}
 			case errors.Is(err, errEditorDocumentRequired):
 				return problemutil.Problem{
 					Title:  "Editor Document Required",

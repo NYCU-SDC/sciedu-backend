@@ -93,3 +93,28 @@ func (q postgresLifecycleTx) deleteResource(ctx context.Context, id uuid.UUID) e
 	_, err := q.tx.Exec(ctx, "DELETE FROM contents WHERE id=$1", id)
 	return err
 }
+
+// DocumentReferences consults the same relations maintained by the editor's
+// save, copy and cascade paths. Resource creation publishes its replay and
+// resource together, so it has no separate pending reference.
+type DocumentReferences struct{}
+
+func (DocumentReferences) ContextReferences(ctx context.Context, tx pgx.Tx, id uuid.UUID) (ReferenceState, error) {
+	return referenceState(tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM page_context_texts WHERE text_content_id=$1)", id))
+}
+
+func (DocumentReferences) UnfinishedOperations(ctx context.Context, tx pgx.Tx, id uuid.UUID) (ReferenceState, error) {
+	return referenceState(tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM idempotency_records
+        WHERE status='IN_PROGRESS' AND pending_content_ids @> ARRAY[$1::uuid])`, id))
+}
+
+func referenceState(row pgx.Row) (ReferenceState, error) {
+	var found bool
+	if err := row.Scan(&found); err != nil {
+		return ReferencesUnknown, err
+	}
+	if found {
+		return ReferencesPresent, nil
+	}
+	return ReferencesAbsent, nil
+}

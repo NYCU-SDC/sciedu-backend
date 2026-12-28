@@ -102,7 +102,7 @@ func TestLegacyQuestionUpdateRevisesEveryEditableCoursePostgres(t *testing.T) {
 		t.Helper()
 		for _, course := range courses {
 			var revision int64
-			require.NoError(t, pool.QueryRow(ctx, "SELECT revision FROM course_resource_state WHERE course_id=$1", course).Scan(&revision))
+			require.NoError(t, pool.QueryRow(ctx, "SELECT revision FROM courses WHERE id=$1", course).Scan(&revision))
 			require.Equal(t, want, revision)
 		}
 	}
@@ -112,6 +112,13 @@ func TestLegacyQuestionUpdateRevisesEveryEditableCoursePostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "changed", updated.Content)
 	checkRevisions(2)
+	_, err = pool.Exec(ctx, "UPDATE courses SET presentation='{}' WHERE id=$1", courses[1])
+	require.NoError(t, err)
+	_, err = service.UpdateWithOptions(ctx, questionID, QuestionRequest{Type: "TEXT", Content: "blocked v2"}, nil)
+	require.ErrorIs(t, err, errQuestionUpdateReferenced)
+	checkRevisions(2)
+	_, err = pool.Exec(ctx, "UPDATE courses SET presentation=NULL WHERE id=$1", courses[1])
+	require.NoError(t, err)
 	for _, state := range []struct {
 		schema int
 		usage  string
@@ -185,7 +192,7 @@ func TestCourseProtectionSurvivesExperimentStatusRollbackPostgres(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, "before activation", stored.Content)
 	var revision int64
-	require.NoError(t, pool.QueryRow(ctx, "SELECT revision FROM course_resource_state WHERE course_id=$1", course).Scan(&revision))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT revision FROM courses WHERE id=$1", course).Scan(&revision))
 	require.EqualValues(t, 1, revision)
 	assertState("USED")
 	_, err = pool.Exec(ctx, "UPDATE experiments SET status='DRAFT' WHERE id=$1", experiment)

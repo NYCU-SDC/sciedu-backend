@@ -109,19 +109,21 @@ func NewHandler(service HandlerService, logger *zap.Logger) *Handler {
 			if errors.Is(err, errInvalidContentPayload) || errors.Is(err, errInvalidMaterialImage) || errors.Is(err, errEmptyMediaContent) {
 				return problemutil.NewValidateProblem(err.Error())
 			}
-			// Contents referenced elsewhere (today: page_blocks) are protected by ON
-			// DELETE RESTRICT. summer maps neither that nor a plain FK violation.
+			if errors.Is(err, errContentPending) {
+				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict, Type: "urn:sciedu:problem:REQUEST_IN_PROGRESS", Detail: err.Error()}
+			}
+			// Immutable references must be replaced in the document before deletion.
 			if errors.Is(err, errContentReferenced) || errors.Is(err, databaseutil.ErrForeignKeyViolation) {
 				return problemutil.Problem{
 					Title:  "Conflict",
 					Status: http.StatusConflict,
-					Type:   "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409",
+					Type:   "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED",
 					Detail: errContentReferenced.Error(),
 				}
 			}
 			if errors.Is(err, errContentDeletionUnverified) {
 				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
-					Type: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409", Detail: err.Error()}
+					Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: err.Error()}
 			}
 			return problemutil.Problem{}
 		}),
@@ -236,6 +238,7 @@ func (h *Handler) StreamMedia(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "application/octet-stream")
 	disposition := "attachment"
 	if item.mimeType != "" {
 		disposition = "inline"

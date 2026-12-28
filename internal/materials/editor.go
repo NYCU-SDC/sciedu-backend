@@ -91,14 +91,20 @@ type questionOption struct {
 	Label   string    `json:"label"`
 }
 
-// Stub: metadata (mime/size/width/height/sha256) not persisted yet; TE-02 owns it.
 type mediaResource struct {
-	ID   uuid.UUID `json:"id"`
-	Type string    `json:"type"`
-	URL  string    `json:"url"`
+	MIMEType  string    `json:"mimeType"`
+	SizeBytes int64     `json:"sizeBytes"`
+	Width     int32     `json:"width,omitempty"`
+	Height    int32     `json:"height,omitempty"`
+	SHA256    string    `json:"sha256,omitempty"`
+	ID        uuid.UUID `json:"id"`
+	Type      string    `json:"type"`
+	URL       string    `json:"url"`
 }
 
 type documentParts struct {
+	usage    string
+	media    map[uuid.UUID]mediaResource
 	header   Course
 	pages    []ListPagesForDocumentRow
 	blocks   []PageBlock
@@ -224,12 +230,12 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 		})
 	}
 
-	res, err := buildResources(contentByID, optionsByQuestion, p.question, referencedText, referencedMedia, referencedQuestion)
+	res, err := buildResources(p.media, contentByID, optionsByQuestion, p.question, referencedText, referencedMedia, referencedQuestion)
 	if err != nil {
 		return EditorDocument{}, err
 	}
 
-	editable, blockedReason := projectEditability(p.header)
+	editable, blockedReason := projectEditability(p.usage)
 	doc := EditorDocument{
 		SchemaVersion:     2,
 		ID:                p.header.ID,
@@ -252,14 +258,19 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 	return doc, nil
 }
 
-// projectEditability maps TE-03's courses.usage_state (NEVER_USED/USED/
-// UNCONFIRMED) to editable + editBlockedReason.
-func projectEditability(_ Course) (editable bool, blockedReason *string) {
-	// TODO(TE-03): read courses.usage_state; not in schema yet, so treat as editable.
-	return true, nil
+func projectEditability(usage string) (bool, *string) {
+	if usage == "NEVER_USED" {
+		return true, nil
+	}
+	reason := "LEGACY_USAGE_UNCONFIRMED"
+	if usage == "USED" {
+		reason = "FORMALLY_USED"
+	}
+	return false, &reason
 }
 
 func buildResources(
+	metadata map[uuid.UUID]mediaResource,
 	contentByID map[uuid.UUID]Content,
 	optionsByQuestion map[uuid.UUID][]questionOption,
 	questionRows []ListQuestionsByIDsRow,
@@ -269,7 +280,7 @@ func buildResources(
 	texts := make([]textResource, 0, len(referencedText))
 	for id := range referencedText {
 		content, ok := contentByID[id]
-		if !ok {
+		if !ok || content.Type != "TEXT" {
 			return resources{}, fmt.Errorf("%w: missing text content %s", ErrInvalidReference, id)
 		}
 		totalTextBytes += len(content.Content)
@@ -281,7 +292,12 @@ func buildResources(
 
 	media := make([]mediaResource, 0, len(referencedMedia))
 	for id := range referencedMedia {
-		media = append(media, mediaResource{ID: id, Type: "MEDIA", URL: mediaURLPrefix + id.String()})
+		item, ok := metadata[id]
+		if !ok {
+			return resources{}, fmt.Errorf("%w: missing media metadata %s", ErrInvalidReference, id)
+		}
+		item.ID, item.Type, item.URL = id, "MEDIA", mediaURLPrefix+id.String()
+		media = append(media, item)
 	}
 
 	questionByID := make(map[uuid.UUID]ListQuestionsByIDsRow, len(questionRows))
@@ -294,9 +310,16 @@ func buildResources(
 		if !ok {
 			return resources{}, fmt.Errorf("%w: missing question %s", ErrInvalidReference, id)
 		}
-		opts := optionsByQuestion[id]
-		if opts == nil {
-			opts = []questionOption{}
+		opts := []questionOption{}
+		if q.Type == "CHOICE" {
+			opts = append(opts, optionsByQuestion[id]...)
+		}
+		totalTextBytes += len(q.Content)
+		for _, opt := range opts {
+			totalTextBytes += len(opt.Content) + len(opt.Label)
+		}
+		if totalTextBytes > maxHydratedTextBytes {
+			return resources{}, ErrDocumentTooLarge
 		}
 		questions = append(questions, questionResource{
 			ID:      id,

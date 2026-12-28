@@ -95,7 +95,7 @@ func TestTextRetirementEligibility(t *testing.T) {
 		{"unattached", "retired", false, ReferencesAbsent, ReferencesAbsent, nil},
 		{"PageBlock", "referenced", true, ReferencesAbsent, ReferencesAbsent, nil},
 		{"context", "referenced", false, ReferencesPresent, ReferencesAbsent, nil},
-		{"unfinished operation", "referenced", false, ReferencesAbsent, ReferencesPresent, nil},
+		{"unfinished operation", "pending", false, ReferencesAbsent, ReferencesPresent, nil},
 		{"missing context", "unverified", false, ReferencesUnknown, ReferencesAbsent, nil},
 		{"missing operation check", "unverified", false, ReferencesAbsent, ReferencesUnknown, nil},
 		{"failed check", "unverified", false, ReferencesAbsent, ReferencesAbsent, unavailable},
@@ -105,7 +105,7 @@ func TestTextRetirementEligibility(t *testing.T) {
 			r := lifecycleResource{id: uuid.New(), kind: "TEXT"}
 			f := &lifecycleFixture{r: r, block: tt.block, context: tt.context, operations: tt.operations, checkErr: tt.checkErr}
 			l := ResourceLifecycle{store: f}
-			result, err := l.retireText(t.Context(), r.id, now)
+			result, err := l.retireResource(t.Context(), r.id, now)
 			require.ErrorIs(t, err, tt.checkErr)
 			require.Equal(t, tt.want, result)
 			if tt.want == "retired" {

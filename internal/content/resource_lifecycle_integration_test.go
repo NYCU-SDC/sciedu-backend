@@ -133,7 +133,7 @@ func TestTextLifecycleAndCollectionPostgres(t *testing.T) {
 			result := make(chan outcome, 1)
 			if attachFirst {
 				require.NoError(t, change(holder, id, true, now))
-				go func() { status, err := l.retireText(ctx, id, now); result <- outcome{status, err} }()
+				go func() { status, err := l.retireResource(ctx, id, now); result <- outcome{status, err} }()
 			} else {
 				store := postgresLifecycleTx{holder, l.references}
 				row, err := store.lockResource(ctx, id)
@@ -253,4 +253,55 @@ func TestTextLifecycleAndCollectionPostgres(t *testing.T) {
 		require.NoError(t, l.collectOrphan(ctx, id, now, cutoff, remove))
 		require.Equal(t, 3, calls)
 	})
+}
+
+func TestPendingEditorSaveProtectsOrphan(t *testing.T) {
+	dsn := os.Getenv("RESOURCE_LIFECYCLE_INTEGRATION_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	defer pool.Close()
+	actor := uuid.New()
+	_, err = pool.Exec(ctx, "INSERT INTO users(id,email,name,roles) VALUES ($1,$2,'editor',ARRAY['ADMIN']::user_role[])", actor, actor.String()+"@example.test")
+	require.NoError(t, err)
+	q := New(pool)
+	l := NewResourceLifecycle(pool, q, DocumentReferences{})
+	now := time.Now()
+	cutoff := now.Add(-orphanRetention)
+	row, err := q.CreateTextContent(ctx, "pending")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "INSERT INTO media_resource_lifecycle(content_id,orphaned_at) VALUES ($1,$2)", row.ID, cutoff)
+	require.NoError(t, err)
+	claim, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = claim.Rollback(ctx) }()
+	var pid int32
+	require.NoError(t, claim.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+	_, err = claim.Exec(ctx, `INSERT INTO idempotency_records(actor_id, method, path, idempotency_key, request_fingerprint, pending_content_ids)
+        VALUES ($1,'PUT','/editor',gen_random_uuid(),'test',ARRAY[$2::uuid])`, actor, row.ID)
+	require.NoError(t, err)
+	collected := make(chan error, 1)
+	go func() { collected <- l.collectOrphan(ctx, row.ID, now, cutoff, nil) }()
+	require.Eventually(t, func() bool {
+		var blocked bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+            WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked)
+		return err == nil && blocked
+	}, 3*time.Second, 20*time.Millisecond)
+	require.NoError(t, claim.Commit(ctx))
+	require.NoError(t, <-collected)
+	outcome, err := l.retireResource(ctx, row.ID, now)
+	require.NoError(t, err)
+	require.Equal(t, "pending", outcome)
+	require.NoError(t, l.collectOrphan(ctx, row.ID, now, cutoff, nil))
+	_, err = q.GetTextContent(ctx, row.ID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "DELETE FROM idempotency_records WHERE actor_id=$1", actor)
+	require.NoError(t, err)
+	require.NoError(t, l.collectOrphan(ctx, row.ID, now, cutoff, nil))
+	_, err = q.GetTextContent(ctx, row.ID)
+	require.ErrorIs(t, err, pgx.ErrNoRows)
 }

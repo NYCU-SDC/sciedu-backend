@@ -116,3 +116,37 @@ func TestRecoveryRejectsSymlinkedUploadNamespace(t *testing.T) {
 	require.Error(t, recoverUploads(t.Context(), nil, root, time.Now(), NewService(nil, nil).logger))
 	require.DirExists(t, dir)
 }
+
+func TestCommittedUploadCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		referenced, payload, removed bool
+	}{
+		{"retained database row", true, false, false},
+		{"committed payload", false, true, false},
+		{"collected payload", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, uploadDirectory, uuid.NewString())
+			require.NoError(t, os.MkdirAll(dir, 0700))
+			require.NoError(t, markUploadCommitted(dir))
+			if tc.payload {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), []byte("keep"), 0600))
+			}
+			now := time.Now()
+			old := now.Add(-abandonedUploadAge - time.Hour)
+			require.NoError(t, os.Chtimes(dir, old, old))
+			db := &recoveryTestDB{locks: []bool{true}, reference: func(string, string) (bool, error) { return tc.referenced, nil }}
+			require.NoError(t, recoverUploads(t.Context(), db, root, now, NewService(nil, nil).logger))
+			if tc.removed {
+				require.NoDirExists(t, dir)
+				return
+			}
+			require.FileExists(t, filepath.Join(dir, committedUploadMarker))
+			if tc.payload {
+				require.FileExists(t, filepath.Join(dir, "file"))
+			}
+		})
+	}
+}

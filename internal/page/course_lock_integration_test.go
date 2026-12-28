@@ -215,3 +215,23 @@ func TestEditorSaveSerializesLegacyBlockReorder(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, "SELECT revision FROM courses WHERE id = $1", courseID).Scan(&revision))
 	require.EqualValues(t, 2, revision)
 }
+
+func TestLegacyReferencesRespectCourseUsage(t *testing.T) {
+	pool := newIntegrationPool(t)
+	for _, state := range []string{"USED", "UNKNOWN"} {
+		t.Run(state, func(t *testing.T) {
+			id, pages := seedCourseWithPages(t, pool, "legacy")
+			ctx := t.Context()
+			_, err := pool.Exec(ctx, "UPDATE course_resource_state SET usage_state=$1 WHERE course_id=$2", state, id)
+			require.NoError(t, err)
+			store := NewStore(pool)
+			err = store.WithinTx(ctx, func(q PageQuerier, _ BlockQuerier) error {
+				return guardPageMutation(ctx, q, pages[0], zap.NewNop())
+			})
+			require.ErrorIs(t, err, errCourseNotEditable)
+			var revision int64
+			require.NoError(t, pool.QueryRow(ctx, "SELECT revision FROM courses WHERE id=$1", id).Scan(&revision))
+			require.EqualValues(t, 1, revision)
+		})
+	}
+}

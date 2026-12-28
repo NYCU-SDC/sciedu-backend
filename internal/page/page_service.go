@@ -22,6 +22,7 @@ type PageQuerier interface {
 	LockCourseForPageReorder(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	DeferOrderConstraints(ctx context.Context) error
 	SetPageOrders(ctx context.Context, arg SetPageOrdersParams) ([]Page, error)
+	LegacyCourseEditable(ctx context.Context, courseID uuid.UUID) (bool, error)
 	CourseHasPresentation(ctx context.Context, id uuid.UUID) (bool, error)
 	BumpCourseRevision(ctx context.Context, id uuid.UUID) error
 }
@@ -38,6 +39,13 @@ func guardLegacyMutation(ctx context.Context, q PageQuerier, courseID uuid.UUID,
 	}
 	if isV2 {
 		return errEditorDocumentRequired
+	}
+	editable, err := q.LegacyCourseEditable(ctx, courseID)
+	if err != nil {
+		return err
+	}
+	if !editable {
+		return errCourseNotEditable
 	}
 	return q.BumpCourseRevision(ctx, courseID)
 }

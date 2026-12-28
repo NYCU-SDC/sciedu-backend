@@ -40,7 +40,7 @@ func TestScopedResourceReadsDenyBeforeQuery(t *testing.T) {
 				{http.MethodGet, "/api/content/text/" + resourceID, "", false},
 				{http.MethodGet, "/api/content/media/" + resourceID, "", false},
 				{http.MethodGet, "/api/content/text", "", true},
-				{http.MethodPost, "/api/content/text/batch", `{"ids":["` + resourceID + `"]}`, true},
+				{http.MethodPost, "/api/content/text/batch", `{"ids":["` + resourceID + `"]}`, false},
 			} {
 				req := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(endpoint.body))
 				if tt.actor != uuid.Nil {

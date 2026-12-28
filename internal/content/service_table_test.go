@@ -234,18 +234,18 @@ func TestCreateTextContent(t *testing.T) {
 	}{
 		{
 			name:    "empty text",
-			input:   "   ",
+			input:   "",
 			wantErr: errEmptyTextContent,
 		},
 		{
-			name:  "success trims before save",
+			name:  "preserves markdown whitespace",
 			input: "  hello  ",
 			setup: func(q *fakeMediaQuerier) {
 				q.createTextContentFn = func(_ context.Context, content string) (Content, error) {
 					return Content{ID: uuid.New(), Type: "TEXT", Content: content}, nil
 				}
 			},
-			wantSaved: "hello",
+			wantSaved: "  hello  ",
 		},
 	}
 

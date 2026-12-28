@@ -78,7 +78,7 @@ func TestValidateAndNormalizeHappyPath(t *testing.T) {
 	assert.Equal(t, "TEXT", out.pages[0].blocks[0].blockType)
 	assert.Equal(t, "QUESTION", out.pages[0].blocks[1].blockType)
 	assert.ElementsMatch(t, []uuid.UUID{uuid.MustParse(textRes)}, out.textResourceIDs)
-	assert.ElementsMatch(t, []uuid.UUID{uuid.MustParse(qRes)}, out.questionIDs)
+	assert.Equal(t, "TEXT", out.questionTypes[uuid.MustParse(qRes)])
 	assert.Equal(t, "UNSELECTED", out.presetSelection)
 	assert.Nil(t, out.presetID)
 }
@@ -122,6 +122,13 @@ func TestValidateAndNormalizeErrors(t *testing.T) {
 		mutate  func(string) string
 		wantErr error
 	}{
+		{
+			name: "duplicate context reference",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"contextTextIds": []`, fmt.Sprintf(`"contextTextIds": [%q,%q]`, textRes, textRes), 1)
+			},
+			wantErr: ErrInvalidReference,
+		},
 		{
 			name:    "wrong schema version",
 			mutate:  func(s string) string { return strings.ReplaceAll(s, `"schemaVersion": 2`, `"schemaVersion": 1`) },
@@ -271,4 +278,27 @@ func injectSelfAnswerRef(s string) string {
 	// Insert the answer-reference right after the reading-group, before questions.
 	marker := fmt.Sprintf(`{"id": %q, "kind":"reading-group", "children":[{"id":%q,"kind":"text","blockId":%q,"format":"markdown"}]}`, nodeRG, nodeTxt, textBlk)
 	return strings.ReplaceAll(s, marker, marker+ref)
+}
+
+func TestQuestionInputContract(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{"choice", `{"kind":"choice"}`, "CHOICE"},
+		{"text-choice", `{"kind":"text-choice","options":["是","否"]}`, "TEXT"},
+		{"duplicate", `{"kind":"text-choice","options":["A","A"]}`, ""},
+		{"short", `{"kind":"text-choice","options":["A"]}`, ""},
+		{"oversized option", `{"kind":"text-choice","options":["A","` + strings.Repeat("測", 101) + `"]}`, ""},
+		{"extra options", `{"kind":"choice","options":["A","B"]}`, ""},
+		{"unknown", `{"kind":"essay"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := mustDoc(t, strings.Replace(onePageDoc(), `{"kind":"text"}`, tc.raw, 1))
+			got, err := validateAndNormalize(doc, unselectedHeader())
+			if tc.want == "" {
+				require.ErrorIs(t, err, ErrInvalidInputType)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.questionTypes[uuid.MustParse(qRes)])
+		})
+	}
 }

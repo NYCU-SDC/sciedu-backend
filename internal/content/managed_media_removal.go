@@ -49,7 +49,7 @@ func (q postgresLifecycleTx) checkManagedMediaIn(ctx context.Context, root strin
 		return errAmbiguousManagedMedia
 	}
 	dir, err := openManagedAttempt(root, attempt)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		return err
 	}
 	var expected fs.FileInfo

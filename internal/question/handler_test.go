@@ -1382,9 +1382,10 @@ func TestQuestionProtectionProblemType(t *testing.T) {
 		kind string
 	}{
 		{errQuestionProtectedCourse, "urn:sciedu:problem:COURSE_NOT_EDITABLE"},
-		{errQuestionUpdateReferenced, "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409"},
-		{errQuestionHasSubmissions, "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409"},
-		{errQuestionUpdateCorrectAnswer, "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409"},
+		{errQuestionUpdateReferenced, "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED"},
+		{errQuestionReferenced, "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED"},
+		{errQuestionHasSubmissions, "urn:sciedu:problem:COURSE_NOT_EDITABLE"},
+		{errQuestionUpdateCorrectAnswer, "urn:sciedu:problem:COURSE_NOT_EDITABLE"},
 	} {
 		rec := httptest.NewRecorder()
 		h.problemWriter.WriteError(t.Context(), rec, tt.err, h.logger)

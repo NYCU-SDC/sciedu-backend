@@ -94,7 +94,9 @@ func main() {
 	go content.RunUploadRecovery(syncContext, pool, logger)
 
 	contentQueries := content.New(pool)
-	contentService := content.NewService(contentQueries, logger)
+	lifecycle := content.NewResourceLifecycle(pool, contentQueries, content.DocumentReferences{})
+	go lifecycle.RunCollection(syncContext, logger)
+	contentService := content.NewService(contentQueries, logger).WithResourceLifecycle(lifecycle)
 	contentHandler := content.NewHandler(contentService, logger).
 		WithTextCreation(contentService, creationRunner).
 		WithMediaCreation(contentService, resourcecreate.NewUploadRunner(mediaPool))

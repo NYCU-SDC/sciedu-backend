@@ -26,3 +26,5 @@ func wrapTransactionError(err error, logger *zap.Logger, operation string) error
 	}
 	return err
 }
+
+var errCourseNotEditable = errors.New("course usage prevents changes to pages or blocks")

@@ -153,7 +153,8 @@ func TestUploadPoolAcquisitionTimeoutPostgres(t *testing.T) {
 	}
 	start := time.Now()
 	res := call()
-	require.Equal(t, http.StatusServiceUnavailable, res.Code, res.Body.String())
+	require.Equal(t, http.StatusInternalServerError, res.Code, res.Body.String())
+	require.Contains(t, res.Body.String(), "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/500")
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.Empty(t, mediaUploadSlots)
 	require.NoDirExists(t, filepath.Join(root, uploadDirectory))

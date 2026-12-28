@@ -50,8 +50,8 @@ func seedSaveFixture(t *testing.T, pool *pgxpool.Pool) saveFixture {
 		"save-"+suffix, "Save Course").Scan(&f.courseID), "seed course")
 
 	require.NoError(t, pool.QueryRow(ctx,
-		"INSERT INTO contents (type, content) VALUES ('TEXT', $1) RETURNING id",
-		"body text").Scan(&f.textRes), "seed content")
+		"INSERT INTO contents (type, content, creator_id) VALUES ('TEXT', $1, $2) RETURNING id",
+		"body text", f.actorID).Scan(&f.textRes), "seed content")
 	require.NoError(t, pool.QueryRow(ctx,
 		"INSERT INTO questions (content, type) VALUES ($1, 'TEXT') RETURNING id",
 		"a question").Scan(&f.questionID), "seed question")

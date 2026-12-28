@@ -183,27 +183,16 @@ func NewHandler(
 				errors.Is(err, errInvalidCorrectAnswerPayload) {
 				return problemutil.NewValidateProblem(err.Error())
 			}
-			if errors.Is(err, errQuestionProtectedCourse) {
+			switch {
+			case errors.Is(err, errQuestionProtectedCourse), errors.Is(err, errQuestionHasSubmissions), errors.Is(err, errQuestionUpdateCorrectAnswer):
 				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
-					Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: errQuestionProtectedCourse.Error()}
-			}
-			if errors.Is(err, errQuestionHasSubmissions) || errors.Is(err, errQuestionUpdateCorrectAnswer) || errors.Is(err, errQuestionUpdateReferenced) {
+					Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: err.Error()}
+			case errors.Is(err, errQuestionUpdateReferenced), errors.Is(err, errQuestionReferenced):
 				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
-					Type: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409", Detail: err.Error()}
-			}
-			// A question referenced by a page block is protected by ON DELETE
-			// RESTRICT, which summer leaves unmapped.
-			if errors.Is(err, errQuestionReferenced) || errors.Is(err, errDuplicateAnswer) {
-				detail := errQuestionReferenced.Error()
-				if errors.Is(err, errDuplicateAnswer) {
-					detail = errDuplicateAnswer.Error()
-				}
-				return problemutil.Problem{
-					Title:  "Conflict",
-					Status: http.StatusConflict,
-					Type:   "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409",
-					Detail: detail,
-				}
+					Type: "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED", Detail: err.Error()}
+			case errors.Is(err, errDuplicateAnswer):
+				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
+					Type: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409", Detail: errDuplicateAnswer.Error()}
 			}
 			return problemutil.Problem{}
 		}),

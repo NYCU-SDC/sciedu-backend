@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.uber.org/zap"
 )
 
 const orphanRetention = 168 * time.Hour
@@ -20,6 +21,7 @@ const (
 	ReferencesUnknown ReferenceState = iota
 	ReferencesAbsent
 	ReferencesPresent
+	referencePending
 )
 
 // LifecycleReferences reads current authoritative state using the supplied
@@ -85,13 +87,17 @@ func resourceReferences(ctx context.Context, tx lifecycleTx, r lifecycleResource
 		}
 	}
 	if checkOperations {
-		return tx.unfinishedOperations(ctx, r.id)
+		state, err := tx.unfinishedOperations(ctx, r.id)
+		if err == nil && state == ReferencesPresent {
+			return referencePending, nil
+		}
+		return state, err
 	}
 	return ReferencesAbsent, nil
 }
 
-// Confirm eligibility again after the existing SQL path declined TEXT.
-func (l *ResourceLifecycle) retireText(ctx context.Context, id uuid.UUID, now time.Time) (string, error) {
+// Check references and mark retirement under the same row lock.
+func (l *ResourceLifecycle) retireResource(ctx context.Context, id uuid.UUID, now time.Time) (string, error) {
 	outcome := "unverified"
 	err := l.store.withinLifecycleTx(ctx, func(tx lifecycleTx) error {
 		r, err := tx.lockResource(ctx, id)
@@ -99,7 +105,7 @@ func (l *ResourceLifecycle) retireText(ctx context.Context, id uuid.UUID, now ti
 			outcome = "missing"
 			return nil
 		}
-		if err != nil || r.kind != "TEXT" {
+		if err != nil {
 			return err
 		}
 		state, err := resourceReferences(ctx, tx, r, true)
@@ -107,6 +113,8 @@ func (l *ResourceLifecycle) retireText(ctx context.Context, id uuid.UUID, now ti
 			return err
 		}
 		switch state {
+		case referencePending:
+			outcome = "pending"
 		case ReferencesPresent:
 			outcome = "referenced"
 		case ReferencesAbsent:
@@ -150,7 +158,7 @@ func recordTextReferenceChange(ctx context.Context, tx lifecycleTx, id uuid.UUID
 	}
 }
 
-// collectOrphans is intentionally not called by any production entry point.
+// collectOrphans processes one bounded batch.
 // A nil removeMedia uses the transaction-bound managed remover. An override
 // lets tests exercise storage failures while holding the same resource lock.
 // Pass the returned cursor to the next batch. A zero cursor starts a new
@@ -231,4 +239,23 @@ func (l *ResourceLifecycle) collectOrphan(ctx context.Context, id uuid.UUID, now
 		}
 	}
 	return nil
+}
+
+// RunCollection bounds work per tick and resumes after the last examined ID.
+func (l *ResourceLifecycle) RunCollection(ctx context.Context, logger *zap.Logger) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	var cursor uuid.UUID
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			next, err := l.collectOrphans(ctx, now, cursor, nil)
+			cursor = next
+			if err != nil && ctx.Err() == nil {
+				logger.Warn("collect orphaned resources", zap.Error(err))
+			}
+		}
+	}
 }

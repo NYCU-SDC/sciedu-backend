@@ -80,7 +80,6 @@ func NewService(querier Querier, logger *zap.Logger) *Service {
 }
 
 func (s *Service) CreateTextContent(ctx context.Context, content string) (Content, error) {
-	content = strings.TrimSpace(content)
 	if content == "" {
 		return Content{}, errEmptyTextContent
 	}
@@ -94,7 +93,6 @@ func (s *Service) CreateTextContent(ctx context.Context, content string) (Conten
 }
 
 func (s *Service) createOwnedText(ctx context.Context, runner *resourcecreate.Runner, scope resourcecreate.Scope, text string) (resourcecreate.Response, error) {
-	text = strings.TrimSpace(text)
 	if text == "" {
 		return resourcecreate.Response{}, fmt.Errorf("%w: %w", errInvalidContentPayload, errEmptyTextContent)
 	}
@@ -226,9 +224,12 @@ func listTextPage(ctx context.Context, page, pageSize int32, logger *zap.Logger,
 }
 
 func (s *Service) DeleteContent(ctx context.Context, id uuid.UUID) error {
-	outcome, err := s.querier.CheckContentDeletion(ctx, id)
-	if err == nil && outcome == "unverified" && s.lifecycle != nil {
-		outcome, err = s.lifecycle.retireText(ctx, id, time.Now())
+	var outcome string
+	var err error
+	if s.lifecycle != nil {
+		outcome, err = s.lifecycle.retireResource(ctx, id, time.Now())
+	} else {
+		outcome, err = s.querier.CheckContentDeletion(ctx, id)
 	}
 	if err != nil {
 		return databaseutil.WrapDBErrorWithKeyValue(err, "contents", "id", id.String(), s.logger, "check content deletion")
@@ -238,6 +239,8 @@ func (s *Service) DeleteContent(ctx context.Context, id uuid.UUID) error {
 		return nil
 	case "missing":
 		return handlerutil.NewNotFoundError("contents", "id", id.String(), "content not found")
+	case "pending":
+		return errContentPending
 	case "referenced":
 		return errContentReferenced
 	case "unverified":

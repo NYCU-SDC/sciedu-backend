@@ -246,6 +246,12 @@ func TestResourceVisibilityPostgres(t *testing.T) {
 	for _, id := range []uuid.UUID{hidden, draft, staged} {
 		require.Equal(t, http.StatusNotFound, get(student, "/api/content/text/"+id.String()).Code)
 	}
+	for _, id := range []uuid.UUID{hidden, uuid.New()} {
+		miss := call(student, http.MethodPost, "/api/content/text/batch", fmt.Sprintf(`{"ids":["%s"]}`, id))
+		require.Equal(t, http.StatusNotFound, miss.Code, miss.Body.String())
+		require.Equal(t, "application/problem+json", miss.Header().Get("Content-Type"))
+		require.NotContains(t, miss.Body.String(), id.String())
+	}
 	require.Equal(t, http.StatusOK, get(admin, "/api/content/text/"+staged.String()).Code)
 	require.Equal(t, http.StatusNotFound, get(outsider, "/api/content/text/"+staged.String()).Code)
 	require.Equal(t, http.StatusOK, get(outsider, "/api/content/text/"+hidden.String()).Code)
@@ -274,16 +280,11 @@ func TestResourceVisibilityPostgres(t *testing.T) {
 	require.JSONEq(t, "["+choice+"]", rec.Body.String())
 	require.Equal(t, http.StatusNotFound, get(student, "/api/content/media/"+hiddenMedia.String()).Code)
 
-	// The fixture relation stands in for the owning document store. The real
-	// visibility SQL still decides reachability and paginates inside PostgreSQL.
 	contextOnly, foreignContext := addText(uuid.Nil), addText(uuid.Nil)
 	require.Equal(t, http.StatusNotFound, get(student, "/api/content/text/"+contextOnly.String()).Code)
-	relation := content.ContextTextRelationSQL(fmt.Sprintf(
-		"SELECT page_id,text_content_id FROM (VALUES ('%s'::uuid,'%s'::uuid),('%s'::uuid,'%s'::uuid)) fixture(page_id,text_content_id)",
-		visiblePage, contextOnly, hiddenPage, foreignContext))
-	mux = http.NewServeMux()
-	content.NewHandler(cs, nil).WithVisibility(content.NewVisibleResources(q, access, nil).
-		WithContextTextRelation(relation)).RegisterRoutes(mux, set, authorizer)
+	for page, text := range map[uuid.UUID]uuid.UUID{visiblePage: contextOnly, hiddenPage: foreignContext} {
+		exec("UPDATE pages SET presentation = jsonb_build_object('contextTextIds',jsonb_build_array($1::uuid)) WHERE id=$2", text, page)
+	}
 	require.Equal(t, http.StatusOK, get(student, "/api/content/text/"+contextOnly.String()).Code)
 	require.Equal(t, http.StatusNotFound, get(student, "/api/content/text/"+foreignContext.String()).Code)
 	require.Equal(t, http.StatusOK, get(outsider, "/api/content/text/"+contextOnly.String()).Code)

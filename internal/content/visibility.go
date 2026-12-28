@@ -24,7 +24,7 @@ func NewVisibleResources(q *Queries, access auth.ResourceVisibility, logger *zap
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &VisibleResources{q: q, access: access, logger: logger}
+	return &VisibleResources{q: q, access: access, logger: logger, contextTexts: "SELECT page_id, text_content_id FROM page_context_texts"}
 }
 
 func (h *Handler) WithVisibility(reads *VisibleResources) *Handler {
@@ -91,13 +91,21 @@ func (v *VisibleResources) BatchGetTextContents(ctx context.Context, ids []uuid.
 		return nil, err
 	}
 	if !scope.Management && scope.Experiment == uuid.Nil {
-		return nil, nil
+		return nil, missingTextBatch()
 	}
 	items, err := v.selectTexts(ctx, scope, " AND c.id = ANY($4::uuid[]) ORDER BY array_position($4::uuid[], c.id)", ids)
 	if err != nil {
 		return nil, databaseutil.WrapDBError(err, v.logger, "batch get visible texts")
 	}
+	// Preserve partial results without disclosing which IDs exist outside the scope.
+	if len(items) == 0 {
+		return nil, missingTextBatch()
+	}
 	return items, nil
+}
+
+func missingTextBatch() error {
+	return handlerutil.NewNotFoundError("contents", "ids", "", "no visible text resources found")
 }
 
 func (v *VisibleResources) ListTextContents(ctx context.Context, page, size int32) (TextPage, error) {
