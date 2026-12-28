@@ -123,7 +123,8 @@ WHERE id = ANY($1::uuid[]);
 
 -- name: DeleteIdempotencyRecord :exec
 -- Releases an in-progress claim when the owning request fails, so a retry can reclaim it.
-DELETE FROM idempotency_records WHERE id = $1;
+-- Conditional on IN_PROGRESS so a commit the client could not acknowledge keeps its COMPLETED replay.
+DELETE FROM idempotency_records WHERE id = $1 AND status = 'IN_PROGRESS';
 
 -- name: InsertCopiedCourse :exec
 -- Creates the copy as a fresh unlocked DRAFT at revision 1. A duplicate code
