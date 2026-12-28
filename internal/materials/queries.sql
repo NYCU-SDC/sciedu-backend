@@ -80,31 +80,45 @@ SET code = $3,
 WHERE id = $1 AND revision = $2
 RETURNING revision;
 
--- name: UpsertDocumentPage :exec
+-- name: UpsertDocumentPage :execrows
 -- Upsert a page by its client-supplied id (deferrable unique tolerates reorders).
+-- The DO UPDATE's WHERE enforces ownership at the database so a concurrent save of the
+-- same id under another course fails (zero rows affected) instead of mutating it.
 INSERT INTO pages (id, course_id, title, display_order, presentation, updated_at)
 VALUES ($1, $2, $3, $4, $5, now())
 ON CONFLICT (id) DO UPDATE
 SET title = EXCLUDED.title,
     display_order = EXCLUDED.display_order,
     presentation = EXCLUDED.presentation,
-    updated_at = now();
+    updated_at = now()
+WHERE pages.course_id = EXCLUDED.course_id;
 
 -- name: DeleteDocumentPagesNotIn :exec
 -- Removes the course's pages omitted from the new snapshot (cascades their blocks).
 DELETE FROM pages
 WHERE course_id = $1 AND id <> ALL($2::uuid[]);
 
--- name: UpsertDocumentBlock :exec
+-- name: UpsertDocumentBlock :execrows
+-- INSERT path: WHERE EXISTS blocks a NEW block from pointing at a page in another course.
+-- DO UPDATE path: WHERE EXISTS blocks moving an EXISTING block whose current page is in
+-- another course. Same-course moves between pages stay legal (checked via current page_id).
 INSERT INTO page_blocks (id, page_id, content_id, question_id, display_order, required, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, now())
+SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::int, $6::bool, now()
+WHERE EXISTS (
+    SELECT 1 FROM pages
+    WHERE pages.id = $2 AND pages.course_id = $7
+)
 ON CONFLICT (id) DO UPDATE
 SET page_id = EXCLUDED.page_id,
     content_id = EXCLUDED.content_id,
     question_id = EXCLUDED.question_id,
     display_order = EXCLUDED.display_order,
     required = EXCLUDED.required,
-    updated_at = now();
+    updated_at = now()
+WHERE EXISTS (
+    SELECT 1 FROM pages
+    WHERE pages.id = page_blocks.page_id AND pages.course_id = $7
+);
 
 -- name: DeleteDocumentBlocksNotIn :exec
 -- Removes blocks omitted from the new snapshot across all of the course's pages.

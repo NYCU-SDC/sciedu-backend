@@ -213,14 +213,18 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	pageIDs := make([]uuid.UUID, 0, len(doc.pages))
 	blockIDs := make([]uuid.UUID, 0)
 	for _, pg := range doc.pages {
-		if err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
+		affected, err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
 			ID:           pg.id,
 			CourseID:     courseID,
 			Title:        pg.title,
 			DisplayOrder: pg.displayOrder,
 			Presentation: pg.presentation,
-		}); err != nil {
+		})
+		if err != nil {
 			return SaveResult{}, err
+		}
+		if affected == 0 {
+			return SaveResult{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
 		}
 		pageIDs = append(pageIDs, pg.id)
 	}
@@ -231,15 +235,20 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 	for _, pg := range doc.pages {
 		for _, b := range pg.blocks {
 			contentID, questionID := blockResourceColumns(b)
-			if err := q.UpsertDocumentBlock(ctx, UpsertDocumentBlockParams{
+			affected, err := q.UpsertDocumentBlock(ctx, UpsertDocumentBlockParams{
 				ID:           b.id,
 				PageID:       b.pageID,
 				ContentID:    contentID,
 				QuestionID:   questionID,
 				DisplayOrder: b.displayOrder,
 				Required:     b.required,
-			}); err != nil {
+				CourseID:     courseID,
+			})
+			if err != nil {
 				return SaveResult{}, err
+			}
+			if affected == 0 {
+				return SaveResult{}, fmt.Errorf("%w: block id or page reference crosses courses", ErrInvalidInput)
 			}
 			blockIDs = append(blockIDs, b.id)
 		}
@@ -362,7 +371,7 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID, recordI
 		if err != nil {
 			return SaveResult{}, err
 		}
-		if err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
+		if _, err := q.UpsertDocumentPage(ctx, UpsertDocumentPageParams{
 			ID:           maps.page[pg.ID],
 			CourseID:     newCourseID,
 			Title:        pg.Title,
@@ -381,13 +390,14 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID, recordI
 		if b.QuestionID.Valid {
 			questionID = pgtype.UUID{Bytes: questionMap[uuid.UUID(b.QuestionID.Bytes)], Valid: true}
 		}
-		if err := q.UpsertDocumentBlock(ctx, UpsertDocumentBlockParams{
+		if _, err := q.UpsertDocumentBlock(ctx, UpsertDocumentBlockParams{
 			ID:           maps.block[b.ID],
 			PageID:       maps.page[b.PageID],
 			ContentID:    contentID,
 			QuestionID:   questionID,
 			DisplayOrder: b.DisplayOrder,
 			Required:     b.Required,
+			CourseID:     newCourseID,
 		}); err != nil {
 			return SaveResult{}, err
 		}
