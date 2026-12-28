@@ -142,18 +142,10 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 	}
 
 	// Gate before any write: a missing (422) / unverifiable (503) preset must not persist.
-	presetWarnings, err := s.checkPreset(ctx, doc)
+	availability, presetWarnings, err := s.checkPreset(ctx, doc)
 	if err != nil {
 		return SaveResult{}, err
 	}
-	availability := "AVAILABLE"
-	if len(presetWarnings) > 0 {
-		availability = "REMOVED"
-		if presetWarnings[0].Code == "PRESET_AVAILABILITY_UNKNOWN" {
-			availability = "UNKNOWN"
-		}
-	}
-
 	return s.store.SaveDocument(ctx, in.CourseID, in.Request.ExpectedRevision, recordID, doc, func(parts documentParts) (int32, []byte, error) {
 		if parts.header.Status == CourseStatusPUBLISHED {
 			if _, err := validatePublish(parts); err != nil {
@@ -166,7 +158,7 @@ func (s *Service) runSave(ctx context.Context, in SaveInput, recordID uuid.UUID)
 		}
 		editorDoc.Warnings = append(editorDoc.Warnings, presetWarnings...)
 		if editorDoc.Preset.Selection == "SELECTED" && editorDoc.Preset.PresetID != nil {
-			editorDoc.Preset.Availability = &availability
+			editorDoc.Preset.Availability = availability
 		}
 		body, err := json.Marshal(editorDoc)
 		if err != nil {

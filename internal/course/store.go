@@ -169,7 +169,7 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 	return toRecord(GetCourseByIDRow(row)), nil
 }
 
-func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
+func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return Record{}, err
@@ -182,6 +182,9 @@ func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseSta
 	}
 	if locked.Native {
 		return Record{}, ErrEditorDocumentRequired
+	}
+	if expectedRevision != nil && locked.Revision != *expectedRevision {
+		return Record{}, materials.ErrRevisionConflict
 	}
 	row, err := q.UpdateCourseStatus(ctx, UpdateCourseStatusParams{Status: status, ID: id})
 	if err != nil {

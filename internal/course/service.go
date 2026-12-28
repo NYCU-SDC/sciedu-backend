@@ -31,7 +31,7 @@ type Repository interface {
 	Count(ctx context.Context, filter ListFilter) (int64, error)
 	ByID(ctx context.Context, id uuid.UUID) (Record, error)
 	Update(ctx context.Context, params UpdateParams) (Record, error)
-	UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error)
+	UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error)
 }
 
 type StudentCourseDecision struct {
@@ -194,12 +194,18 @@ func (s *Service) Update(ctx context.Context, params UpdateParams) (Record, erro
 	return record, nil
 }
 
-func (s *Service) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
+func (s *Service) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error) {
 	if !validCourseStatus(status) {
 		return Record{}, fmt.Errorf("%w: unknown course status", errInvalidCoursePayload)
 	}
 
-	record, err := s.repo.UpdateStatus(ctx, id, status)
+	if expectedRevision != nil && *expectedRevision < 1 {
+		return Record{}, fmt.Errorf("%w: invalid expectedRevision", errInvalidCoursePayload)
+	}
+	record, err := s.repo.UpdateStatus(ctx, id, status, expectedRevision)
+	if errors.Is(err, materials.ErrRevisionConflict) {
+		return Record{}, err
+	}
 	if errors.Is(err, ErrEditorDocumentRequired) {
 		return Record{}, err
 	}

@@ -135,6 +135,9 @@ type paginatedExperimentParticipantsResponse struct {
 }
 
 type assignedCourseResponse struct {
+	Revision     int64           `json:"revision,omitempty"`
+	Presentation json.RawMessage `json:"presentation,omitempty"`
+
 	Preset      *PresetState `json:"preset,omitempty"`
 	ID          uuid.UUID    `json:"id"`
 	Code        string       `json:"code"`
@@ -664,6 +667,10 @@ func (h *Handler) ReplaceCourse(w http.ResponseWriter, r *http.Request) {
 	actor, ok := auth.UserIDFromContext(ctx)
 	if !ok {
 		h.problemWriter.WriteError(ctx, w, handlerutil.ErrUnauthorized, h.logger)
+		return
+	}
+	if len(r.Header.Values("Idempotency-Key")) != 1 {
+		h.problemWriter.WriteError(ctx, w, errInvalidExperimentPayload, h.logger)
 		return
 	}
 	var req Replacement

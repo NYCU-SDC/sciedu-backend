@@ -35,6 +35,7 @@ type MutationRepository interface {
 }
 
 type Repository interface {
+	ReplacementReplay(context.Context, ReplacementReplayParams) (ReplacementReplayRow, error)
 	List(ctx context.Context, params ListParams) ([]Record, error)
 	Count(ctx context.Context, filter ListFilter) (int64, error)
 	Create(ctx context.Context, params CreateParams) (Record, error)
@@ -441,6 +442,7 @@ func (s *Service) AddCourses(ctx context.Context, experimentID uuid.UUID, reques
 		}
 		return nil, databaseutil.WrapDBError(err, s.logger, "add experiment Courses transaction")
 	}
+	s.resolveAvailability(ctx, assignments)
 	return assignments, nil
 }
 

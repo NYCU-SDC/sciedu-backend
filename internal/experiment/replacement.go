@@ -45,8 +45,24 @@ func validateCourseMutation(e Record) error {
 func (s *Service) ReplaceCourse(ctx context.Context, r Replacement) (CourseAssignment, error) {
 	var result CourseAssignment
 	hash := sha256.Sum256(r.Target[:])
-	err := s.repo.WithinTx(ctx, func(repo MutationRepository) error {
-		scope := ReplacementReplayParams{ActorID: r.Actor, ExperimentID: r.Experiment, OriginalCourseID: r.Original, IdempotencyKey: r.Key}
+	scope := ReplacementReplayParams{ActorID: r.Actor, ExperimentID: r.Experiment, OriginalCourseID: r.Original, IdempotencyKey: r.Key}
+	// Avoid contacting the catalog on retries. A concurrent commit between
+	// this read and the transaction is handled by the second lookup under lock.
+	replay, err := s.repo.ReplacementReplay(ctx, scope)
+	if err == nil {
+		err = decodeReplacement(replay, hash, &result)
+		return result, err
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return result, databaseutil.WrapDBError(err, s.logger, "read replacement replay")
+	}
+	var ids map[string]bool
+	if s.presetIDs != nil {
+		if catalog, lookupErr := s.presetIDs(ctx); lookupErr == nil {
+			ids = catalog
+		}
+	}
+	err = s.repo.WithinTx(ctx, func(repo MutationRepository) error {
 		locked, err := repo.TryReplacementLock(ctx, r.Actor.String()+"/"+r.Experiment.String()+"/"+r.Original.String()+"/"+r.Key.String())
 		if err != nil {
 			return err
@@ -56,10 +72,7 @@ func (s *Service) ReplaceCourse(ctx context.Context, r Replacement) (CourseAssig
 		}
 		replay, err := repo.ReplacementReplay(ctx, scope)
 		if err == nil {
-			if !bytes.Equal(hash[:], replay.RequestHash) {
-				return assignmentConflict{"IDEMPOTENCY_KEY_REUSED", "key already used for a different replacement"}
-			}
-			return json.Unmarshal(replay.ResponseBody, &result)
+			return decodeReplacement(replay, hash, &result)
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -97,6 +110,7 @@ func (s *Service) ReplaceCourse(ctx context.Context, r Replacement) (CourseAssig
 			return err
 		}
 		result = added[0]
+		applyAvailability(result.Course.Preset, ids)
 		body, err := json.Marshal(result)
 		if err != nil {
 			return err
@@ -134,10 +148,24 @@ func (s *Service) resolveAvailability(ctx context.Context, items []CourseAssignm
 				return
 			}
 		}
-		availability := "REMOVED"
-		if ids[*p.ID] {
-			availability = "AVAILABLE"
-		}
-		p.Availability = &availability
+		applyAvailability(p, ids)
 	}
+}
+
+func applyAvailability(p *PresetState, ids map[string]bool) {
+	if p == nil || p.ID == nil || ids == nil {
+		return
+	}
+	availability := "REMOVED"
+	if ids[*p.ID] {
+		availability = "AVAILABLE"
+	}
+	p.Availability = &availability
+}
+
+func decodeReplacement(replay ReplacementReplayRow, hash [sha256.Size]byte, result *CourseAssignment) error {
+	if !bytes.Equal(hash[:], replay.RequestHash) {
+		return assignmentConflict{"IDEMPOTENCY_KEY_REUSED", "key already used for a different replacement"}
+	}
+	return json.Unmarshal(replay.ResponseBody, result)
 }

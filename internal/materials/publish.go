@@ -40,6 +40,7 @@ type courseWriteResult struct {
 	Status       string          `json:"status"`
 	Revision     int64           `json:"revision"`
 	Presentation json.RawMessage `json:"presentation"`
+	Preset       PresetState     `json:"preset"`
 	Warnings     []warning       `json:"warnings,omitempty"`
 	CreatedAt    time.Time       `json:"createdAt"`
 	UpdatedAt    time.Time       `json:"updatedAt"`
@@ -91,20 +92,17 @@ func (s *Service) runSetStatus(ctx context.Context, in SetStatusInput, recordID 
 		return SaveResult{}, fmt.Errorf("%w: status must be DRAFT, PUBLISHED or ARCHIVED", ErrInvalidInput)
 	}
 
-	var warnings []warning
-	if target == CourseStatusPUBLISHED {
-		header, err := s.store.CourseDocumentHeader(ctx, in.CourseID)
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if header.Revision != in.ExpectedRevision {
-			return SaveResult{}, ErrRevisionConflict
-		}
-		warnings, err = s.checkPreset(ctx, normalizedDoc{presetSelection: header.PresetSelection, presetID: pgTextPtr(header.PresetID)})
-		if err != nil {
-			return SaveResult{}, err
-		}
+	// Resolve the management projection before locking the course. The
+	// transaction rechecks the revision before using this catalog snapshot.
+	current, err := s.store.CourseDocumentHeader(ctx, in.CourseID)
+	if err != nil {
+		return SaveResult{}, err
 	}
+	if current.Revision != in.ExpectedRevision {
+		return SaveResult{}, ErrRevisionConflict
+	}
+	preset := buildPresetState(current.PresetSelection, current.PresetID)
+	preset.Availability = s.presetAvailability(ctx, preset.Selection, preset.PresetID)
 	validate := func(parts documentParts) ([]warning, error) {
 		if target != CourseStatusPUBLISHED {
 			return nil, nil // only publishing runs the completeness gate
@@ -113,13 +111,14 @@ func (s *Service) runSetStatus(ctx context.Context, in SetStatusInput, recordID 
 			return nil, err
 		}
 		checks, err := validatePublish(parts)
-		return append(checks, warnings...), err
+		return append(checks, presetWarnings(preset.Availability)...), err
 	}
 
 	return s.store.SetStatus(ctx, in.CourseID, in.ExpectedRevision, recordID, target, validate, func(header Course, warnings []warning) (int32, []byte, error) {
 		result := courseWriteResult{
 			ID:           header.ID,
 			Presentation: header.Presentation,
+			Preset:       preset,
 			Code:         header.Code,
 			Title:        header.Title,
 			Status:       string(header.Status),

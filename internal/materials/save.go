@@ -3,6 +3,8 @@ package materials
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -182,10 +184,10 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 	if doc.SchemaVersion != 2 {
 		return out, fmt.Errorf("%w: schemaVersion must be 2", ErrInvalidInput)
 	}
-	if l := utf8.RuneCountInString(doc.Code); l < 1 || l > 100 {
+	if l := utf8.RuneCountInString(doc.Code); l < 1 || l > 100 || strings.TrimSpace(doc.Code) == "" {
 		return out, fmt.Errorf("%w: code length out of range", ErrInvalidInput)
 	}
-	if l := utf8.RuneCountInString(doc.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(doc.Title); l < 1 || l > 200 || strings.TrimSpace(doc.Title) == "" {
 		return out, fmt.Errorf("%w: title length out of range", ErrInvalidInput)
 	}
 	if doc.Description != nil && utf8.RuneCountInString(*doc.Description) > 4000 {
@@ -263,7 +265,7 @@ func normalizePage(
 	out *normalizedDoc,
 ) (normalizedPage, error) {
 	var np normalizedPage
-	if l := utf8.RuneCountInString(pg.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(pg.Title); l < 1 || l > 200 || strings.TrimSpace(pg.Title) == "" {
 		return np, fmt.Errorf("%w: page title length out of range", ErrInvalidInput)
 	}
 	if len(pg.Blocks) > maxBlocksPerPage {
@@ -320,6 +322,11 @@ func normalizePage(
 	}
 	if len(dedupeUUIDs(pres.ContextTextIDs)) != len(pres.ContextTextIDs) {
 		return np, fmt.Errorf("%w: duplicate contextTextIds on page %s", ErrInvalidReference, pg.ID)
+	}
+	for _, b := range pg.Blocks {
+		if b.Type == "TEXT" && slices.Contains(pres.ContextTextIDs, b.ResourceID) {
+			return np, fmt.Errorf("%w: visible text cannot also be context-only on the same page", ErrInvalidReference)
+		}
 	}
 	out.textResourceIDs = append(out.textResourceIDs, pres.ContextTextIDs...)
 

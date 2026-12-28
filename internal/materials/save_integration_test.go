@@ -221,3 +221,47 @@ func TestDocumentIdentityOwnership(t *testing.T) {
 	require.EqualValues(t, 3, current.Revision)
 	require.Contains(t, string(current.Pages[0].Presentation), changed.textNode.String())
 }
+
+func TestConcurrentCrossCourseIdentity(t *testing.T) {
+	pool := newMaterialsIntegrationPool(t)
+	svc := NewService(NewStore(pool), nil)
+	for _, kind := range []string{"page", "block", "node"} {
+		t.Run(kind, func(t *testing.T) {
+			a, b := seedSaveFixture(t, pool), seedSaveFixture(t, pool)
+			switch kind {
+			case "page":
+				b.pageID = a.pageID
+			case "block":
+				b.textBlock = a.textBlock
+			case "node":
+				b.textNode = a.textNode
+			}
+			start := make(chan struct{})
+			results := make(chan error, 2)
+			inputs := []SaveInput{a.saveInput(t, a.body(1), uuid.New()), b.saveInput(t, b.body(1), uuid.New())}
+			for _, input := range inputs {
+				go func() { <-start; _, err := svc.SaveDocument(t.Context(), input); results <- err }()
+			}
+			close(start)
+			first, second := <-results, <-results
+			if first != nil {
+				first, second = second, first
+			}
+			require.NoError(t, first)
+			require.ErrorIs(t, second, ErrInvalidInput)
+			var revisions []int64
+			for _, f := range []saveFixture{a, b} {
+				doc, err := svc.ReadDocument(t.Context(), f.courseID)
+				require.NoError(t, err)
+				revisions = append(revisions, doc.Revision)
+				if doc.Revision == 1 {
+					require.Empty(t, doc.Pages)
+					continue
+				}
+				require.Len(t, doc.Pages, 1)
+				require.Equal(t, f.textRes, doc.Pages[0].Blocks[0].ResourceID)
+			}
+			require.ElementsMatch(t, []int64{1, 2}, revisions)
+		})
+	}
+}

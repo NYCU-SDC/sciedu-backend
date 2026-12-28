@@ -135,11 +135,23 @@ func TestAPICourseLifecycleAndList(t *testing.T) {
 	assert.Equal(t, prefix+"Advanced Biology", updated.Title)
 	assert.Equal(t, "updated description", *updated.Description)
 	assert.Equal(t, CourseStatusDRAFT, updated.Status)
+	require.EqualValues(t, 2, updated.Revision)
+	for _, tc := range []struct {
+		revision int
+		status   int
+	}{{0, 400}, {1, 409}} {
+		code, body = callCourseAPI(t, manager, http.MethodPut, "/api/courses/"+first.ID.String()+"/status", fmt.Sprintf(`{"status":"PUBLISHED","expectedRevision":%d}`, tc.revision))
+		require.Equal(t, tc.status, code, string(body))
+		if tc.status == 409 {
+			require.Contains(t, string(body), "REVISION_CONFLICT")
+		}
+	}
 
 	code, body = callCourseAPI(t, manager, http.MethodPut, "/api/courses/"+first.ID.String()+"/status", `{"status":"PUBLISHED"}`)
 	require.Equal(t, http.StatusOK, code, "response body: %s", body)
 	published := decodeCourseResponse(t, body)
 	assert.Equal(t, CourseStatusPUBLISHED, published.Status)
+	require.EqualValues(t, 3, published.Revision)
 
 	code, body = callCourseAPI(t, manager, http.MethodGet, "/api/courses/"+first.ID.String(), "")
 	require.Equal(t, http.StatusOK, code, "response body: %s", body)

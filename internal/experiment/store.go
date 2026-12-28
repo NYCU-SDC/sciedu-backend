@@ -79,6 +79,9 @@ type ParticipantAssignment struct {
 }
 
 type AssignedCourse struct {
+	Revision     int64           `json:"revision,omitempty"`
+	Presentation json.RawMessage `json:"presentation,omitempty"`
+
 	Preset      *PresetState `json:"preset,omitempty"`
 	ID          uuid.UUID    `json:"id"`
 	Code        string       `json:"code"`
@@ -235,6 +238,7 @@ func (s *Store) ListCourses(ctx context.Context, experimentID uuid.UUID, limit i
 			row.ID, row.Code, row.Title, row.Description, row.Status,
 			row.CreatedAt, row.UpdatedAt, row.LinkedAt,
 		)
+		assignment.Course.Revision, assignment.Course.Presentation = row.Revision, row.Presentation
 		assignment.Course.Preset = storedPreset(row.PresetSelection, textPtr(row.PresetID))
 		assignments = append(assignments, assignment)
 	}
@@ -283,10 +287,9 @@ func (s *Store) ListStudentCourses(ctx context.Context, experimentID uuid.UUID, 
 
 	assignments := make([]CourseAssignment, 0, len(rows))
 	for _, row := range rows {
-		assignments = append(assignments, courseAssignment(
-			row.ID, row.Code, row.Title, row.Description, row.Status,
-			row.CreatedAt, row.UpdatedAt, row.LinkedAt,
-		))
+		assignment := courseAssignment(row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt, row.LinkedAt)
+		assignment.Course.Revision, assignment.Course.Presentation = row.Revision, row.Presentation
+		assignments = append(assignments, assignment)
 	}
 	return assignments, nil
 }
@@ -318,9 +321,9 @@ func (s *Store) ListCurrentCourses(ctx context.Context, experimentID uuid.UUID) 
 	}
 	courses := make([]AssignedCourse, 0, len(rows))
 	for _, row := range rows {
-		courses = append(courses, assignedCourse(
-			row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt,
-		))
+		course := assignedCourse(row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt)
+		course.Revision, course.Presentation = row.Revision, row.Presentation
+		courses = append(courses, course)
 	}
 	return courses, nil
 }
@@ -394,9 +397,8 @@ func (s *Store) LockCourseCandidates(ctx context.Context, courseIDs []uuid.UUID)
 
 	courses := make([]AssignedCourse, 0, len(rows))
 	for _, row := range rows {
-		courses = append(courses, assignedCourse(
-			row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt,
-		))
+		course := assignedCourse(row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt)
+		courses = append(courses, course)
 	}
 	return courses, nil
 }
@@ -464,6 +466,7 @@ func (s *Store) AddCourses(ctx context.Context, experimentID uuid.UUID, courseID
 			row.ID, row.Code, row.Title, row.Description, row.Status,
 			row.CreatedAt, row.UpdatedAt, row.LinkedAt,
 		)
+		assignment.Course.Revision, assignment.Course.Presentation = row.Revision, row.Presentation
 		assignment.Course.Preset = storedPreset(row.PresetSelection, textPtr(row.PresetID))
 		assignments = append(assignments, assignment)
 	}

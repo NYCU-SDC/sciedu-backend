@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -119,7 +120,11 @@ func completeRecord(ctx context.Context, q *Queries, id uuid.UUID, responseStatu
 
 // ReleaseIdempotencyKey removes a failed in-flight claim so the key can be retried.
 func (s *Store) ReleaseIdempotencyKey(ctx context.Context, id uuid.UUID) error {
-	return s.queries.DeleteIdempotencyRecord(ctx, id)
+	// The HTTP request may have disconnected during catalog validation or
+	// rollback. Never leave its claim (and pending resource IDs) pinned.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.queries.DeleteIdempotencyRecord(cleanup, id)
 }
 
 // SaveDocument atomically replaces a course's pages, blocks, metadata,

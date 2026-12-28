@@ -78,4 +78,6 @@ func TestCopyRequestValidate(t *testing.T) {
 	assert.ErrorIs(t, copyRequest{Code: "", Title: "t"}.validate(), ErrInvalidInput)
 	assert.ErrorIs(t, copyRequest{Code: "c", Title: ""}.validate(), ErrInvalidInput)
 	assert.NoError(t, copyRequest{Code: "c", Title: "t"}.validate())
+	assert.ErrorIs(t, copyRequest{Code: "   ", Title: "t"}.validate(), ErrInvalidInput)
+	assert.ErrorIs(t, copyRequest{Code: "c", Title: "   "}.validate(), ErrInvalidInput)
 }

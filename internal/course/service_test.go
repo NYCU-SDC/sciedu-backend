@@ -99,7 +99,7 @@ func (f *fakeRepository) Update(ctx context.Context, params UpdateParams) (Recor
 	return Record{}, nil
 }
 
-func (f *fakeRepository) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
+func (f *fakeRepository) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error) {
 	f.updateStatusCalls++
 	if f.updateStatusFn != nil {
 		return f.updateStatusFn(ctx, id, status)
@@ -208,7 +208,7 @@ func TestServiceUpdateAndStatusValidation(t *testing.T) {
 			svc := NewService(repo, nil, nil, nil)
 			var err error
 			if tt.updateStatus {
-				_, err = svc.UpdateStatus(t.Context(), id, tt.status)
+				_, err = svc.UpdateStatus(t.Context(), id, tt.status, nil)
 			} else {
 				_, err = svc.Update(t.Context(), tt.params)
 			}

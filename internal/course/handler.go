@@ -110,7 +110,7 @@ func NewHandler(service *Service, publisher StatusPublisher, logger *zap.Logger)
 			if problem := resourcecreate.Problem(err); problem.Status != 0 {
 				return problem
 			}
-			if errors.Is(err, materials.ErrCourseNotEditable) {
+			if errors.Is(err, materials.ErrCourseNotEditable) || errors.Is(err, materials.ErrRevisionConflict) {
 				return materials.ProblemMapping(err)
 			}
 			var syntaxErr *json.SyntaxError
@@ -296,7 +296,7 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	record, err := h.service.UpdateStatus(ctx, id, request.Status)
+	record, err := h.service.UpdateStatus(ctx, id, request.Status, request.ExpectedRevision)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return

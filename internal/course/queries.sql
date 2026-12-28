@@ -76,4 +76,4 @@ WHERE id = sqlc.arg('id')
 RETURNING id, code, title, description, status, created_at, updated_at, revision, presentation, preset_selection, preset_id, usage_state;
 
 -- name: LockCourse :one
-SELECT (presentation IS NOT NULL)::boolean AS native, usage_state FROM courses WHERE id=$1 FOR UPDATE;
+SELECT (presentation IS NOT NULL)::boolean AS native, usage_state, revision FROM courses WHERE id=$1 FOR UPDATE;

@@ -155,6 +155,7 @@ SELECT c.id,
        c.description,
        c.status,
        c.created_at,
+       c.revision, c.presentation,
        c.updated_at,
        c.preset_selection, c.preset_id,
        ec.linked_at
@@ -204,6 +205,7 @@ SELECT c.id,
        c.description,
        c.status,
        c.created_at,
+       c.revision, c.presentation,
        c.updated_at
 FROM experiment_courses ec
 JOIN courses c ON c.id = ec.course_id
@@ -218,6 +220,7 @@ SELECT c.id,
        c.description,
        c.status,
        c.created_at,
+       c.revision, c.presentation,
        c.updated_at,
        ec.linked_at
 FROM experiment_courses ec
@@ -260,6 +263,7 @@ SELECT c.id,
        c.description,
        c.status,
        c.created_at,
+       c.revision, c.presentation,
        c.updated_at,
        c.preset_selection, c.preset_id,
        inserted.linked_at

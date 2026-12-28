@@ -123,6 +123,18 @@ func TestValidateAndNormalizeErrors(t *testing.T) {
 		wantErr error
 	}{
 		{
+			name: "visible text used as hidden context",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"contextTextIds": []`, fmt.Sprintf(`"contextTextIds": [%q]`, textRes), 1)
+			},
+			wantErr: ErrInvalidReference,
+		},
+		{
+			name:    "blank title",
+			mutate:  func(s string) string { return strings.Replace(s, `"T1"`, `"   "`, 1) },
+			wantErr: ErrInvalidInput,
+		},
+		{
 			name: "duplicate context reference",
 			mutate: func(s string) string {
 				return strings.Replace(s, `"contextTextIds": []`, fmt.Sprintf(`"contextTextIds": [%q,%q]`, textRes, textRes), 1)

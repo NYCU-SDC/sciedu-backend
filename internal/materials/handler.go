@@ -19,9 +19,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// A little above the 5 MiB document limit, to leave room for the envelope.
-const maxSaveBodyBytes = 6 * 1024 * 1024
-
 type HandlerService interface {
 	ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error)
 	SaveDocument(ctx context.Context, in SaveInput) (SaveResult, error)
@@ -94,12 +91,12 @@ func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSaveBodyBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxDocumentBytes+1))
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", ErrInvalidInput), logger)
 		return
 	}
-	if len(raw) > maxSaveBodyBytes {
+	if len(raw) > maxDocumentBytes {
 		h.problemWriter.WriteError(ctx, w, ErrDocumentTooLarge, logger)
 		return
 	}
@@ -159,7 +156,7 @@ func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSaveBodyBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxDocumentBytes+1))
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", ErrInvalidInput), logger)
 		return
