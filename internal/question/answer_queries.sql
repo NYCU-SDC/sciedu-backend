@@ -52,7 +52,7 @@ LIMIT sqlc.arg(batch_size);
 -- name: CreateAnswer :one
 INSERT INTO answers (question_id, user_id, experiment_id, selected_option_id, text_answer)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, question_id, user_id, experiment_id, selected_option_id, text_answer, created_at, updated_at;
+RETURNING *;
 
 -- name: CreateAnswerResult :one
 INSERT INTO answer_results (answer_id, status, method, is_correct, graded_at, correct_answer_version)

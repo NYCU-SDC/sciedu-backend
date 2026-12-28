@@ -5,8 +5,10 @@ package database_test
 import (
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +49,7 @@ func TestCourseExperimentMigrationRelationship(t *testing.T) {
 	require.NoError(t, databaseutil.MigrationUp(sourceURL, databaseURL, logger))
 	assertMigrationVersion(t, databaseURL, 33)
 	assertCourseForeignKeyDefinition(t, databaseURL)
+	assertSQLCSchema(t, databaseURL)
 }
 
 func migrationSourceURL(t *testing.T) string {
@@ -158,4 +161,38 @@ func assertCourseForeignKeyDefinition(t *testing.T, databaseURL string) {
 		  AND conname = 'experiment_courses_course_id_fkey'
 	`).Scan(&definition))
 	assert.Contains(t, definition, "FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE")
+}
+
+// Generate into a temporary directory, then compare against the schema installed
+// by golang-migrate. PostgreSQL catches forward references that sqlc accepts.
+func assertSQLCSchema(t *testing.T, databaseURL string) {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	dir := t.TempDir()
+	output := filepath.Join(dir, "schema.sql")
+	cmd := exec.CommandContext(t.Context(), "bash", "scripts/create_sqlc_full_schema.sh", "--output-file", output, "--sqlc-yaml", filepath.Join(dir, "sqlc.yaml"))
+	cmd.Dir = filepath.Join(filepath.Dir(file), "../..")
+	log, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(log))
+	ddl, err := os.ReadFile(output)
+	require.NoError(t, err)
+	pool := newMigrationPool(t, databaseURL)
+	defer pool.Close()
+	ctx := t.Context()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, "CREATE SCHEMA sqlc_comparison; SET LOCAL search_path=sqlc_comparison,public")
+	require.NoError(t, err)
+	// The test owns the outer transaction so even a failing check rolls back.
+	sql := strings.NewReplacer("\nBEGIN;", "", "\nCOMMIT;", "", "\nSET TRANSACTION ISOLATION LEVEL READ COMMITTED;", "").Replace(string(ddl))
+	_, err = tx.Exec(ctx, sql)
+	require.NoError(t, err)
+	const columns = `SELECT array_agg(concat_ws(':',table_name,column_name,udt_name,is_nullable,character_maximum_length) ORDER BY table_name,ordinal_position)
+ FROM information_schema.columns WHERE table_schema=$1 AND table_name<>'schema_migrations'`
+	var actual, generated []string
+	require.NoError(t, tx.QueryRow(ctx, columns, "public").Scan(&actual))
+	require.NoError(t, tx.QueryRow(ctx, columns, "sqlc_comparison").Scan(&generated))
+	require.Equal(t, actual, generated)
 }

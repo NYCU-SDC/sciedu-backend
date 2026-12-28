@@ -229,15 +229,58 @@ func (ns NullExperimentStatus) Value() (driver.Value, error) {
 	return string(ns.ExperimentStatus), nil
 }
 
+type UserRole string
+
+const (
+	UserRoleSTUDENT      UserRole = "STUDENT"
+	UserRoleEXPERIMENTER UserRole = "EXPERIMENTER"
+	UserRoleADMIN        UserRole = "ADMIN"
+)
+
+func (e *UserRole) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = UserRole(s)
+	case string:
+		*e = UserRole(s)
+	default:
+		return fmt.Errorf("unsupported scan type for UserRole: %T", src)
+	}
+	return nil
+}
+
+type NullUserRole struct {
+	UserRole UserRole
+	Valid    bool // Valid is true if UserRole is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullUserRole) Scan(value interface{}) error {
+	if value == nil {
+		ns.UserRole, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.UserRole.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullUserRole) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.UserRole), nil
+}
+
 type Answer struct {
 	ID               uuid.UUID
 	QuestionID       uuid.UUID
 	UserID           uuid.UUID
-	ExperimentID     uuid.UUID
 	SelectedOptionID pgtype.UUID
 	TextAnswer       pgtype.Text
 	CreatedAt        pgtype.Timestamptz
 	UpdatedAt        pgtype.Timestamptz
+	ExperimentID     uuid.UUID
 }
 
 type AnswerResult struct {
@@ -281,12 +324,12 @@ type Course struct {
 	Title           string
 	Description     pgtype.Text
 	Status          CourseStatus
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
 	Revision        int64
 	Presentation    []byte
 	PresetSelection string
 	PresetID        pgtype.Text
-	CreatedAt       pgtype.Timestamptz
-	UpdatedAt       pgtype.Timestamptz
 	UsageState      CourseUsageState
 	FirstUsedAt     pgtype.Timestamptz
 }
@@ -303,6 +346,14 @@ type CourseRetiredID struct {
 	CourseID  uuid.UUID
 	RetiredID uuid.UUID
 	RetiredAt pgtype.Timestamptz
+}
+
+type DocumentIdentity struct {
+	ID       uuid.UUID
+	CourseID uuid.UUID
+	PageID   uuid.UUID
+	Kind     string
+	Retired  bool
 }
 
 type Experiment struct {
@@ -378,10 +429,10 @@ type Message struct {
 	ChatID      uuid.UUID
 	PreviousID  pgtype.UUID
 	Content     pgtype.Text
-	AgenticData []byte
 	Role        string
 	Status      string
 	CreatedAt   pgtype.Timestamptz
+	AgenticData []byte
 	ErrorCode   pgtype.Text
 }
 
@@ -423,9 +474,9 @@ type Page struct {
 	CourseID     uuid.UUID
 	Title        string
 	DisplayOrder int32
-	Presentation []byte
 	CreatedAt    pgtype.Timestamptz
 	UpdatedAt    pgtype.Timestamptz
+	Presentation []byte
 }
 
 type PageBlock struct {
@@ -517,10 +568,10 @@ type User struct {
 	Email       string
 	Name        string
 	AvatarUrl   pgtype.Text
-	GradeLevel  pgtype.Int4
-	Roles       []interface{}
-	LastLoginAt pgtype.Timestamptz
-	DisabledAt  pgtype.Timestamptz
+	Roles       []UserRole
 	CreatedAt   pgtype.Timestamptz
 	UpdatedAt   pgtype.Timestamptz
+	LastLoginAt pgtype.Timestamptz
+	DisabledAt  pgtype.Timestamptz
+	GradeLevel  pgtype.Int4
 }
