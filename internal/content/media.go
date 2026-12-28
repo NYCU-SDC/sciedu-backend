@@ -115,7 +115,8 @@ func syncMediaDirectory(path string) error {
 	if err != nil {
 		return fmt.Errorf("open media directory: %w", err)
 	}
-	defer dir.Close()
+	// Sync reports durability failures. Closing this read-only handle is best-effort.
+	defer func() { _ = dir.Close() }()
 	if err := dir.Sync(); err != nil {
 		return fmt.Errorf("sync media directory: %w", err)
 	}

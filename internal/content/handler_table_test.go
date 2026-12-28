@@ -108,18 +108,26 @@ func (roles contentRoleQuerier) ActiveUserRoles(context.Context, uuid.UUID) ([]a
 func newContentRoleMux(svc *fakeHandlerService, actor uuid.UUID, roles []auth.Role) *http.ServeMux {
 	h := NewHandler(svc, zap.NewNop())
 	h.reads = svc
-	h.createMedia = func(ctx context.Context, _ resourcecreate.Scope, load mediaInput) (resourcecreate.Response, error) {
+	h.createMedia = func(ctx context.Context, _ resourcecreate.Scope, load mediaInput) (_ resourcecreate.Response, retErr error) {
 		dir, err := os.MkdirTemp("", "media-handler-test-")
 		if err != nil {
 			return resourcecreate.Response{}, err
 		}
-		defer os.RemoveAll(dir)
+		defer func() {
+			if err := os.RemoveAll(dir); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}()
 		upload, _, err := load(dir, func() error { return nil })
 		if err != nil {
 			return resourcecreate.Response{}, err
 		}
 		if upload.spool != nil {
-			defer upload.spool.Close()
+			defer func() {
+				if err := upload.spool.Close(); err != nil {
+					retErr = errors.Join(retErr, err)
+				}
+			}()
 		}
 		item, err := svc.CreateMediaContent(ctx, upload)
 		if err != nil {

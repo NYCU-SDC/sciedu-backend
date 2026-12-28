@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,7 +55,7 @@ func TestStalledUploadReleasesAdmissionAndSpool(t *testing.T) {
 	defer server.Close()
 	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { assert.NoError(t, conn.Close()) }()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
 	_, err = fmt.Fprintf(conn, "POST /api/content/media HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=stall\r\nContent-Length: 2097152\r\nIdempotency-Key: %s\r\n\r\n--stall\r\nContent-Disposition: form-data; name=\"content\"; filename=\"file.bin\"\r\n\r\n", uuid.NewString())
 	require.NoError(t, err)
@@ -62,7 +63,7 @@ func TestStalledUploadReleasesAdmissionAndSpool(t *testing.T) {
 	require.NoError(t, err)
 	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err)
-	defer res.Body.Close()
+	defer func() { assert.NoError(t, res.Body.Close()) }()
 	require.Equal(t, http.StatusBadRequest, res.StatusCode)
 	require.Empty(t, mediaUploadSlots)
 	require.EqualValues(t, 1, db.rollbacks.Load())

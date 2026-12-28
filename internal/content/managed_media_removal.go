@@ -54,7 +54,7 @@ func (q postgresLifecycleTx) checkManagedMediaIn(ctx context.Context, root strin
 	}
 	var expected fs.FileInfo
 	if dir != nil {
-		defer dir.Close()
+		defer func() { _ = dir.Close() }() // Handle cleanup does not change the removal result.
 		entries, err := dir.Open(".")
 		if err != nil {
 			return err
@@ -117,7 +117,7 @@ func openManagedAttempt(root, attempt string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer opened.Close()
+	defer func() { _ = opened.Close() }()
 	current, err := opened.Stat(".")
 	if err != nil {
 		return nil, err
@@ -129,7 +129,7 @@ func openManagedAttempt(root, attempt string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer namespace.Close()
+	defer func() { _ = namespace.Close() }()
 	return openExistingUploadDirectory(namespace, attempt)
 }
 
@@ -147,7 +147,7 @@ func openExistingUploadDirectory(root *os.Root, name string) (*os.Root, error) {
 	}
 	opened, err := dir.Stat(".")
 	if err != nil || !os.SameFile(info, opened) {
-		dir.Close()
+		_ = dir.Close() // Preserve the stat or ownership error.
 		if err != nil {
 			return nil, err
 		}

@@ -62,7 +62,7 @@ func recoverUploads(ctx context.Context, db uploadTransactions, root string, now
 	if err != nil {
 		return err
 	}
-	defer mediaRoot.Close()
+	defer func() { _ = mediaRoot.Close() }() // Closing the directory handle cannot change recovery's result.
 	namespaceInfo, err := mediaRoot.Lstat(uploadDirectory)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -77,7 +77,7 @@ func recoverUploads(ctx context.Context, db uploadTransactions, root string, now
 	if err != nil {
 		return err
 	}
-	defer uploads.Close()
+	defer func() { _ = uploads.Close() }()
 	opened, err := uploads.Stat(".")
 	if err != nil {
 		return err
