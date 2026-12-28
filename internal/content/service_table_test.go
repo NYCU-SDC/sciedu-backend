@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,7 +25,7 @@ type fakeMediaQuerier struct {
 	countTextContentsFn    func(ctx context.Context) (int64, error)
 	batchGetTextContentsFn func(ctx context.Context, ids []uuid.UUID) ([]Content, error)
 	batchGetContentsFn     func(ctx context.Context, ids []uuid.UUID) ([]Content, error)
-	deleteContentFn        func(ctx context.Context, id uuid.UUID) error
+	markOrphanFn           func(ctx context.Context, id uuid.UUID) (string, error)
 }
 
 func (f *fakeMediaQuerier) CreateMediaContent(ctx context.Context, content string) (Content, error) {
@@ -92,11 +93,11 @@ func (f *fakeMediaQuerier) BatchGetContents(ctx context.Context, ids []uuid.UUID
 	return nil, nil
 }
 
-func (f *fakeMediaQuerier) DeleteContent(ctx context.Context, id uuid.UUID) error {
-	if f.deleteContentFn != nil {
-		return f.deleteContentFn(ctx, id)
+func (f *fakeMediaQuerier) CheckContentDeletion(ctx context.Context, id uuid.UUID) (string, error) {
+	if f.markOrphanFn != nil {
+		return f.markOrphanFn(ctx, id)
 	}
-	return nil
+	return "unverified", nil
 }
 
 func TestCreateMediaContent(t *testing.T) {
@@ -233,18 +234,18 @@ func TestCreateTextContent(t *testing.T) {
 	}{
 		{
 			name:    "empty text",
-			input:   "   ",
+			input:   "",
 			wantErr: errEmptyTextContent,
 		},
 		{
-			name:  "success trims before save",
+			name:  "preserves markdown whitespace",
 			input: "  hello  ",
 			setup: func(q *fakeMediaQuerier) {
 				q.createTextContentFn = func(_ context.Context, content string) (Content, error) {
 					return Content{ID: uuid.New(), Type: "TEXT", Content: content}, nil
 				}
 			},
-			wantSaved: "hello",
+			wantSaved: "  hello  ",
 		},
 	}
 
@@ -283,11 +284,13 @@ func TestListTextContents(t *testing.T) {
 		wantOffset     int32
 		wantTotalPages int32
 		wantHasNext    bool
+		skipList       bool
+		wantErr        bool
 	}{
 		{
-			name:           "defaults pagination",
-			page:           0,
-			pageSize:       0,
+			name:           "first page",
+			page:           defaultPage,
+			pageSize:       defaultPageSize,
 			totalItems:     35,
 			wantLimit:      defaultPageSize,
 			wantOffset:     0,
@@ -295,15 +298,17 @@ func TestListTextContents(t *testing.T) {
 			wantHasNext:    true,
 		},
 		{
-			name:           "caps max page size",
+			name:           "maximum page size",
 			page:           2,
-			pageSize:       999,
+			pageSize:       maxPageSize,
 			totalItems:     350,
 			wantLimit:      maxPageSize,
 			wantOffset:     maxPageSize,
 			wantTotalPages: 4,
 			wantHasNext:    true,
 		},
+		{name: "offset beyond SQL range", page: math.MaxInt32, pageSize: 100, totalItems: math.MaxInt32, wantTotalPages: 21_474_837, skipList: true},
+		{name: "count beyond response range", page: 1, pageSize: 1, totalItems: int64(math.MaxInt32) + 1, skipList: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -313,6 +318,9 @@ func TestListTextContents(t *testing.T) {
 					return tt.totalItems, nil
 				},
 				listTextContentsFn: func(_ context.Context, arg ListTextContentsParams) ([]Content, error) {
+					if tt.skipList {
+						t.Fatal("unexpected list query")
+					}
 					if arg.Limit != tt.wantLimit {
 						t.Fatalf("expected limit %d, got %d", tt.wantLimit, arg.Limit)
 					}
@@ -325,6 +333,12 @@ func TestListTextContents(t *testing.T) {
 			svc := NewService(q, zap.NewNop())
 
 			page, err := svc.ListTextContents(context.Background(), tt.page, tt.pageSize)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected pagination error")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("ListTextContents error: %v", err)
 			}
@@ -333,6 +347,37 @@ func TestListTextContents(t *testing.T) {
 			}
 			if page.HasNextPage != tt.wantHasNext {
 				t.Fatalf("expected hasNextPage %t, got %t", tt.wantHasNext, page.HasNextPage)
+			}
+		})
+	}
+}
+
+func TestContentDeletionDoesNotAuthorizeCollection(t *testing.T) {
+	for _, tt := range []struct {
+		outcome  string
+		queryErr error
+		want     error
+	}{
+		{outcome: "referenced", want: errContentReferenced},
+		{outcome: "unverified", want: errContentDeletionUnverified},
+		{outcome: "missing"},
+		{queryErr: errors.New("database unavailable")},
+		{outcome: "unknown"},
+	} {
+		t.Run(tt.outcome, func(t *testing.T) {
+			id := uuid.New()
+			queries := &fakeMediaQuerier{markOrphanFn: func(_ context.Context, got uuid.UUID) (string, error) {
+				if got != id {
+					t.Fatalf("candidate query used %v, want %v", got, id)
+				}
+				return tt.outcome, tt.queryErr
+			}}
+			err := NewService(queries, nil).DeleteContent(t.Context(), id)
+			if err == nil {
+				t.Fatal("deletion unexpectedly succeeded without authoritative reference checks")
+			}
+			if tt.want != nil && !errors.Is(err, tt.want) {
+				t.Fatalf("got %v, want %v", err, tt.want)
 			}
 		})
 	}

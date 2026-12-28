@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -80,6 +81,9 @@ func (s *Store) BumpCourseRevision(ctx context.Context, id uuid.UUID, expectedRe
 
 // ClaimIdempotencyKey returns claimed=false with the existing record on a duplicate scope+key.
 func (s *Store) ClaimIdempotencyKey(ctx context.Context, params InsertIdempotencyRecordParams) (record IdempotencyRecord, claimed bool, err error) {
+	if params.PendingContentIds == nil {
+		params.PendingContentIds = []uuid.UUID{}
+	}
 	record, err = s.queries.InsertIdempotencyRecord(ctx, params)
 	if err == nil {
 		return record, true, nil
@@ -116,7 +120,11 @@ func completeRecord(ctx context.Context, q *Queries, id uuid.UUID, responseStatu
 
 // ReleaseIdempotencyKey removes a failed in-flight claim so the key can be retried.
 func (s *Store) ReleaseIdempotencyKey(ctx context.Context, id uuid.UUID) error {
-	return s.queries.DeleteIdempotencyRecord(ctx, id)
+	// The HTTP request may have disconnected during catalog validation or
+	// rollback. Never leave its claim (and pending resource IDs) pinned.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.queries.DeleteIdempotencyRecord(cleanup, id)
 }
 
 // SaveDocument atomically replaces a course's pages, blocks, metadata,
@@ -135,60 +143,28 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		return SaveResult{}, err
 	}
 
-	if err := verifyResources(ctx, q, doc); err != nil {
+	if _, err := q.LockDocumentCourse(ctx, courseID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SaveResult{}, ErrRevisionConflict
+		}
 		return SaveResult{}, err
 	}
 
-	incomingSet := map[uuid.UUID]struct{}{}
-	incomingPages := make([]uuid.UUID, 0, len(doc.pages))
-	incomingBlocks := make([]uuid.UUID, 0)
-	for _, pg := range doc.pages {
-		incomingSet[pg.id] = struct{}{}
-		incomingPages = append(incomingPages, pg.id)
-		for _, b := range pg.blocks {
-			incomingSet[b.id] = struct{}{}
-			incomingBlocks = append(incomingBlocks, b.id)
-		}
-	}
-
-	// Reject reuse of a page/block id retired by an earlier save (node ids live in JSONB, untracked).
-	incoming := append(append(make([]uuid.UUID, 0, len(incomingPages)+len(incomingBlocks)), incomingPages...), incomingBlocks...)
-	if len(incoming) > 0 {
-		reused, err := q.CountRetiredIDsInSet(ctx, CountRetiredIDsInSetParams{CourseID: courseID, Column2: incoming})
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if reused > 0 {
-			return SaveResult{}, fmt.Errorf("%w: reuse of a deleted page or block id", ErrInvalidInput)
-		}
-	}
-
-	// Reject an incoming id that already belongs to another course; the upsert would otherwise
-	// silently steal that page/block without touching the source course's revision.
-	if len(incomingPages) > 0 {
-		foreign, err := q.CountForeignPageIDs(ctx, CountForeignPageIDsParams{CourseID: courseID, Column2: incomingPages})
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if foreign > 0 {
-			return SaveResult{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
-		}
-	}
-	if len(incomingBlocks) > 0 {
-		foreign, err := q.CountForeignBlockIDs(ctx, CountForeignBlockIDsParams{CourseID: courseID, Column2: incomingBlocks})
-		if err != nil {
-			return SaveResult{}, err
-		}
-		if foreign > 0 {
-			return SaveResult{}, fmt.Errorf("%w: block id already belongs to another course", ErrInvalidInput)
-		}
-	}
-	currentPages, err := q.ListCoursePageIDs(ctx, courseID)
+	header, err := q.GetCourseDocumentHeader(ctx, courseID)
 	if err != nil {
 		return SaveResult{}, err
 	}
-	currentBlocks, err := q.ListCourseBlockIDs(ctx, courseID)
-	if err != nil {
+	if header.UsageState != CourseUsageStateNEVERUSED {
+		return SaveResult{}, ErrCourseNotEditable
+	}
+	if header.Revision != expectedRevision {
+		return SaveResult{}, ErrRevisionConflict
+	}
+	ids := append(append([]uuid.UUID{}, doc.textResourceIDs...), doc.mediaResource...)
+	if _, err := q.LockDocumentContents(ctx, LockDocumentContentsParams{CourseID: courseID, Ids: ids}); err != nil {
+		return SaveResult{}, err
+	}
+	if err := verifyResources(ctx, q, recordID, doc); err != nil {
 		return SaveResult{}, err
 	}
 
@@ -204,6 +180,10 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		PresetSelection: doc.presetSelection,
 		PresetID:        presetID,
 	}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolationCode {
+			return SaveResult{}, ErrCodeConflict
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SaveResult{}, ErrRevisionConflict
 		}
@@ -221,7 +201,7 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 			Presentation: pg.presentation,
 		})
 		if err != nil {
-			return SaveResult{}, err
+			return SaveResult{}, identityError(err)
 		}
 		if affected == 0 {
 			return SaveResult{}, fmt.Errorf("%w: page id already belongs to another course", ErrInvalidInput)
@@ -229,7 +209,7 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 		pageIDs = append(pageIDs, pg.id)
 	}
 	if err := q.DeleteDocumentPagesNotIn(ctx, DeleteDocumentPagesNotInParams{CourseID: courseID, Column2: pageIDs}); err != nil {
-		return SaveResult{}, err
+		return SaveResult{}, identityError(err)
 	}
 
 	for _, pg := range doc.pages {
@@ -245,34 +225,16 @@ func (s *Store) SaveDocument(ctx context.Context, courseID uuid.UUID, expectedRe
 				CourseID:     courseID,
 			})
 			if err != nil {
-				return SaveResult{}, err
+				return SaveResult{}, identityError(err)
 			}
 			if affected == 0 {
-				return SaveResult{}, fmt.Errorf("%w: block id or page reference crosses courses", ErrInvalidInput)
+				return SaveResult{}, fmt.Errorf("%w: block id belongs to another page", ErrInvalidInput)
 			}
 			blockIDs = append(blockIDs, b.id)
 		}
 	}
 	if err := q.DeleteDocumentBlocksNotIn(ctx, DeleteDocumentBlocksNotInParams{CourseID: courseID, Column2: blockIDs}); err != nil {
 		return SaveResult{}, err
-	}
-
-	// Retire ids that existed before this save but are absent from the new snapshot.
-	retired := make([]uuid.UUID, 0)
-	for _, id := range currentPages {
-		if _, kept := incomingSet[id]; !kept {
-			retired = append(retired, id)
-		}
-	}
-	for _, id := range currentBlocks {
-		if _, kept := incomingSet[id]; !kept {
-			retired = append(retired, id)
-		}
-	}
-	if len(retired) > 0 {
-		if err := q.RecordRetiredIDs(ctx, RecordRetiredIDsParams{CourseID: courseID, Column2: retired}); err != nil {
-			return SaveResult{}, err
-		}
 	}
 
 	parts, err := readParts(ctx, q, courseID)
@@ -306,29 +268,28 @@ func (s *Store) CopyDocument(ctx context.Context, sourceID, newCourseID, recordI
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 
-	header, err := q.GetCourseDocumentHeader(ctx, sourceID)
-	if err != nil {
+	if _, err := q.LockDocumentCourse(ctx, sourceID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SaveResult{}, ErrNotFound
 		}
 		return SaveResult{}, err
 	}
-	if len(header.Presentation) == 0 {
-		// Legacy source; conversion is not implemented yet.
-		return SaveResult{}, ErrUnsupportedVersion
+	source, err := readParts(ctx, q, sourceID)
+	if err != nil {
+		return SaveResult{}, err
 	}
-	if header.Revision != req.ExpectedSourceRevision {
+	if source.header.Revision != req.ExpectedSourceRevision {
 		return SaveResult{}, ErrRevisionConflict
 	}
-
-	pages, err := q.ListPagesForDocument(ctx, sourceID)
-	if err != nil {
+	if len(source.header.Presentation) == 0 {
+		if err := projectLegacy(&source); err != nil {
+			return SaveResult{}, err
+		}
+	}
+	if err := validateStoredDocument(source); err != nil {
 		return SaveResult{}, err
 	}
-	blocks, err := q.ListBlocksForDocument(ctx, sourceID)
-	if err != nil {
-		return SaveResult{}, err
-	}
+	header, pages, blocks := source.header, source.pages, source.blocks
 
 	maps := idMaps{
 		page:  make(map[uuid.UUID]uuid.UUID, len(pages)),
@@ -430,9 +391,18 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 
+	if _, err := q.LockDocumentCourse(ctx, courseID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SaveResult{}, ErrNotFound
+		}
+		return SaveResult{}, err
+	}
 	parts, err := readParts(ctx, q, courseID)
 	if err != nil {
 		return SaveResult{}, err
+	}
+	if parts.header.Revision != expectedRevision {
+		return SaveResult{}, ErrRevisionConflict
 	}
 	if len(parts.header.Presentation) == 0 {
 		return SaveResult{}, ErrUnsupportedVersion
@@ -443,7 +413,7 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 		return SaveResult{}, err
 	}
 
-	newRevision, err := q.SetCourseStatus(ctx, SetCourseStatusParams{
+	header, err := q.SetCourseStatus(ctx, SetCourseStatusParams{
 		ID:       courseID,
 		Revision: expectedRevision,
 		Status:   target,
@@ -455,9 +425,6 @@ func (s *Store) SetStatus(ctx context.Context, courseID uuid.UUID, expectedRevis
 		return SaveResult{}, err
 	}
 
-	header := parts.header
-	header.Status = target
-	header.Revision = newRevision
 	status, body, err := finalize(header, warnings)
 	if err != nil {
 		return SaveResult{}, err
@@ -524,33 +491,41 @@ func (s *Store) copyQuestions(ctx context.Context, q *Queries, questionMap map[u
 }
 
 // verifyResources rejects blocks whose resourceId is missing or the wrong content type.
-func verifyResources(ctx context.Context, q *Queries, doc normalizedDoc) error {
-	if err := checkContentType(ctx, q, doc.textResourceIDs, "TEXT"); err != nil {
+func verifyResources(ctx context.Context, q *Queries, recordID uuid.UUID, doc normalizedDoc) error {
+	if err := checkContentType(ctx, q, recordID, doc.textResourceIDs, "TEXT"); err != nil {
 		return err
 	}
-	if err := checkContentType(ctx, q, doc.mediaResource, "MEDIA"); err != nil {
+	if err := checkContentType(ctx, q, recordID, doc.mediaResource, "MEDIA"); err != nil {
 		return err
 	}
-	ids := dedupeUUIDs(doc.questionIDs)
+	ids := make([]uuid.UUID, 0, len(doc.questionTypes))
+	for id := range doc.questionTypes {
+		ids = append(ids, id)
+	}
 	if len(ids) == 0 {
 		return nil
 	}
-	n, err := q.CountQuestionsByIDs(ctx, ids)
+	locked, err := q.LockDocumentQuestions(ctx, ids)
 	if err != nil {
 		return err
 	}
-	if int(n) != len(ids) {
+	if len(locked) != len(ids) {
 		return fmt.Errorf("%w: one or more question resources do not exist", ErrInvalidReference)
+	}
+	for _, question := range locked {
+		if doc.questionTypes[question.ID] != question.Type {
+			return fmt.Errorf("%w: input does not match question %s", ErrInvalidInputType, question.ID)
+		}
 	}
 	return nil
 }
 
-func checkContentType(ctx context.Context, q *Queries, raw []uuid.UUID, kind string) error {
+func checkContentType(ctx context.Context, q *Queries, recordID uuid.UUID, raw []uuid.UUID, kind string) error {
 	ids := dedupeUUIDs(raw)
 	if len(ids) == 0 {
 		return nil
 	}
-	n, err := q.CountContentsByIDsAndType(ctx, CountContentsByIDsAndTypeParams{Column1: ids, Type: kind})
+	n, err := q.CountContentsByIDsAndType(ctx, CountContentsByIDsAndTypeParams{Ids: ids, Kind: kind, RecordID: recordID})
 	if err != nil {
 		return err
 	}
@@ -558,6 +533,18 @@ func checkContentType(ctx context.Context, q *Queries, raw []uuid.UUID, kind str
 		return fmt.Errorf("%w: one or more %s resources do not exist", ErrInvalidReference, kind)
 	}
 	return nil
+}
+
+func (s *Store) snapshot(ctx context.Context, courseID uuid.UUID) (documentParts, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return documentParts{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
+		return documentParts{}, err
+	}
+	return readParts(ctx, s.queries.WithTx(tx), courseID)
 }
 
 func readParts(ctx context.Context, q *Queries, courseID uuid.UUID) (documentParts, error) {
@@ -593,7 +580,13 @@ func readParts(ctx context.Context, q *Queries, courseID uuid.UUID) (documentPar
 			return documentParts{}, err
 		}
 	}
+	media, err := documentMedia(ctx, q, contents)
+	if err != nil {
+		return documentParts{}, err
+	}
 	return documentParts{
+		usage:    string(header.UsageState),
+		media:    media,
 		header:   header,
 		pages:    pages,
 		blocks:   blocks,
@@ -625,4 +618,12 @@ func dedupeUUIDs(ids []uuid.UUID) []uuid.UUID {
 		out = append(out, id)
 	}
 	return out
+}
+
+func identityError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.ConstraintName == "document_identity_pkey" {
+		return fmt.Errorf("%w: document id belongs to another page or has been retired", ErrInvalidInput)
+	}
+	return err
 }

@@ -22,19 +22,30 @@ type PageQuerier interface {
 	LockCourseForPageReorder(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	DeferOrderConstraints(ctx context.Context) error
 	SetPageOrders(ctx context.Context, arg SetPageOrdersParams) ([]Page, error)
+	LegacyCourseEditable(ctx context.Context, courseID uuid.UUID) (bool, error)
 	CourseHasPresentation(ctx context.Context, id uuid.UUID) (bool, error)
 	BumpCourseRevision(ctx context.Context, id uuid.UUID) error
 }
 
 // guardLegacyMutation rejects a Page/Block write on a native-v2 course (edit via
 // the editor) and bumps a legacy course's revision in the same transaction.
-func guardLegacyMutation(ctx context.Context, q PageQuerier, courseID uuid.UUID) error {
+func guardLegacyMutation(ctx context.Context, q PageQuerier, courseID uuid.UUID, logger *zap.Logger) error {
+	if _, err := q.LockCourseForPageReorder(ctx, courseID); err != nil {
+		return databaseutil.WrapDBErrorWithKeyValue(err, "courses", "id", courseID.String(), logger, "lock course for legacy mutation")
+	}
 	isV2, err := q.CourseHasPresentation(ctx, courseID)
 	if err != nil {
 		return err
 	}
 	if isV2 {
 		return errEditorDocumentRequired
+	}
+	editable, err := q.LegacyCourseEditable(ctx, courseID)
+	if err != nil {
+		return err
+	}
+	if !editable {
+		return errCourseNotEditable
 	}
 	return q.BumpCourseRevision(ctx, courseID)
 }
@@ -63,6 +74,7 @@ type PageRequest struct {
 
 // Detail mirrors the PageDetail model in pages.tsp: a page plus its blocks in display order.
 type Detail struct {
+	Revision int64
 	Page
 	Blocks []Block
 }
@@ -90,16 +102,17 @@ func NewPageService(querier PageStore, blockService *BlockService, courses Cours
 	}
 }
 
-func (s *PageService) ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, error) {
-	if _, err := s.courses.ByIDForActor(ctx, actorID, courseID); err != nil {
-		return nil, err
+func (s *PageService) ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, int64, error) {
+	parent, err := s.courses.ByIDForActor(ctx, actorID, courseID)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	pages, err := s.querier.ListPagesByCourse(ctx, courseID)
 	if err != nil {
-		return nil, databaseutil.WrapDBError(err, s.logger, "list pages by course")
+		return nil, 0, databaseutil.WrapDBError(err, s.logger, "list pages by course")
 	}
-	return pages, nil
+	return pages, parent.Revision, nil
 }
 
 func (s *PageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (Detail, error) {
@@ -107,7 +120,8 @@ func (s *PageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (D
 	if err != nil {
 		return Detail{}, databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "get page")
 	}
-	if _, err := s.courses.ByIDForActor(ctx, actorID, page.CourseID); err != nil {
+	parent, err := s.courses.ByIDForActor(ctx, actorID, page.CourseID)
+	if err != nil {
 		return Detail{}, err
 	}
 
@@ -116,7 +130,7 @@ func (s *PageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (D
 		return Detail{}, err
 	}
 
-	return Detail{Page: page, Blocks: blocks}, nil
+	return Detail{Revision: parent.Revision, Page: page, Blocks: blocks}, nil
 }
 
 func (s *PageService) ListBlocksForActor(ctx context.Context, actorID, pageID uuid.UUID) ([]Block, error) {
@@ -140,7 +154,7 @@ func (s *PageService) Create(ctx context.Context, courseID uuid.UUID, req PageRe
 
 	var page Page
 	err := s.querier.WithinTx(ctx, func(pq PageQuerier, _ BlockQuerier) error {
-		if err := guardLegacyMutation(ctx, pq, courseID); err != nil {
+		if err := guardLegacyMutation(ctx, pq, courseID, s.logger); err != nil {
 			return err
 		}
 		created, err := pq.CreatePage(ctx, CreatePageParams{
@@ -168,11 +182,7 @@ func (s *PageService) Update(ctx context.Context, id uuid.UUID, req PageRequest)
 
 	var page Page
 	err := s.querier.WithinTx(ctx, func(pq PageQuerier, _ BlockQuerier) error {
-		existing, err := pq.GetPageByID(ctx, id)
-		if err != nil {
-			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "get page")
-		}
-		if err := guardLegacyMutation(ctx, pq, existing.CourseID); err != nil {
+		if err := guardPageMutation(ctx, pq, id, s.logger); err != nil {
 			return err
 		}
 		updated, err := pq.UpdatePage(ctx, UpdatePageParams{
@@ -200,11 +210,7 @@ func (s *PageService) Update(ctx context.Context, id uuid.UUID, req PageRequest)
 
 func (s *PageService) Delete(ctx context.Context, id uuid.UUID) error {
 	err := s.querier.WithinTx(ctx, func(pq PageQuerier, _ BlockQuerier) error {
-		existing, err := pq.GetPageByID(ctx, id)
-		if err != nil {
-			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "get page")
-		}
-		if err := guardLegacyMutation(ctx, pq, existing.CourseID); err != nil {
+		if err := guardPageMutation(ctx, pq, id, s.logger); err != nil {
 			return err
 		}
 		rows, err := pq.DeletePage(ctx, id)
@@ -227,10 +233,7 @@ func (s *PageService) Reorder(ctx context.Context, courseID uuid.UUID, pageIDs [
 	// The parent lock serializes membership changes before the transaction reads
 	// and validates the complete Page set.
 	err := s.querier.WithinTx(ctx, func(pageQuerier PageQuerier, _ BlockQuerier) error {
-		if _, err := pageQuerier.LockCourseForPageReorder(ctx, courseID); err != nil {
-			return databaseutil.WrapDBErrorWithKeyValue(err, "courses", "id", courseID.String(), s.logger, "lock course for page reorder")
-		}
-		if err := guardLegacyMutation(ctx, pageQuerier, courseID); err != nil {
+		if err := guardLegacyMutation(ctx, pageQuerier, courseID, s.logger); err != nil {
 			return err
 		}
 

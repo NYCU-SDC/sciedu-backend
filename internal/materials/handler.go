@@ -1,6 +1,7 @@
 package materials
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,9 +18,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
-
-// A little above the 5 MiB document limit, to leave room for the envelope.
-const maxSaveBodyBytes = 6 * 1024 * 1024
 
 type HandlerService interface {
 	ReadDocument(ctx context.Context, courseID uuid.UUID) (EditorDocument, error)
@@ -88,27 +86,35 @@ func (h *Handler) SaveEditor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
-	if err != nil {
+	if err != nil || len(r.Header.Values("Idempotency-Key")) != 1 {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", ErrInvalidInput), logger)
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSaveBodyBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxDocumentBytes+1))
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", ErrInvalidInput), logger)
 		return
 	}
-	if len(raw) > maxSaveBodyBytes {
+	if len(raw) > maxDocumentBytes {
 		h.problemWriter.WriteError(ctx, w, ErrDocumentTooLarge, logger)
 		return
 	}
 
 	var req saveRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(raw) || decoder.Decode(&req) != nil || req.ExpectedRevision < 1 || req.Document.Pages == nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: malformed request body", ErrInvalidInput), logger)
 		return
 	}
 
+	for _, pg := range req.Document.Pages {
+		if pg.Blocks == nil {
+			h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: blocks must be an array", ErrInvalidInput), logger)
+			return
+		}
+	}
 	result, err := h.service.SaveDocument(ctx, SaveInput{
 		CourseID:       id,
 		ActorID:        actorID,
@@ -145,18 +151,20 @@ func (h *Handler) CopyCourse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
-	if err != nil {
+	if err != nil || len(r.Header.Values("Idempotency-Key")) != 1 {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", ErrInvalidInput), logger)
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSaveBodyBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxDocumentBytes+1))
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", ErrInvalidInput), logger)
 		return
 	}
 	var req copyRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(raw) || decoder.Decode(&req) != nil || req.ExpectedSourceRevision < 1 {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: malformed request body", ErrInvalidInput), logger)
 		return
 	}

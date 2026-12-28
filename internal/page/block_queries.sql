@@ -20,29 +20,42 @@ VALUES ($1, $2, $3, $4)
 RETURNING id, page_id, content_id, question_id, display_order, required, created_at, updated_at;
 
 -- name: UpdateContentBlock :one
+WITH locked_page AS MATERIALIZED (
+    SELECT p.id AS locked_page_id FROM pages p
+    JOIN page_blocks b ON b.page_id = p.id
+    WHERE b.id = $1 FOR UPDATE OF p
+)
 UPDATE page_blocks
 SET content_id = $2,
     question_id = NULL,
     display_order = $3,
     required = $4,
     updated_at = NOW()
-WHERE id = $1
+WHERE page_blocks.id = $1 AND page_blocks.page_id IN (SELECT locked_page_id FROM locked_page)
 RETURNING id, page_id, content_id, question_id, display_order, required, created_at, updated_at;
 
 -- name: UpdateQuestionBlock :one
+WITH locked_page AS MATERIALIZED (
+    SELECT p.id AS locked_page_id FROM pages p
+    JOIN page_blocks b ON b.page_id = p.id
+    WHERE b.id = $1 FOR UPDATE OF p
+)
 UPDATE page_blocks
 SET question_id = $2,
     content_id = NULL,
     display_order = $3,
     required = $4,
     updated_at = NOW()
-WHERE id = $1
+WHERE page_blocks.id = $1 AND page_blocks.page_id IN (SELECT locked_page_id FROM locked_page)
 RETURNING id, page_id, content_id, question_id, display_order, required, created_at, updated_at;
 
 -- name: DeleteBlock :execrows
+WITH locked_page AS MATERIALIZED (
+    SELECT p.id AS locked_page_id FROM pages p WHERE p.id = sqlc.arg(page_id) FOR UPDATE
+)
 DELETE FROM page_blocks
-WHERE id = sqlc.arg(id)
-  AND page_id = sqlc.arg(page_id);
+WHERE page_blocks.id = sqlc.arg(id)
+  AND page_blocks.page_id IN (SELECT locked_page_id FROM locked_page);
 
 -- name: LockPageForBlockReorder :one
 -- The foreign key check for a concurrent PageBlock insert takes a key-share

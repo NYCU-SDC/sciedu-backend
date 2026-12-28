@@ -78,11 +78,17 @@ type Block struct {
 }
 
 type BlockService struct {
-	logger    *zap.Logger
-	querier   BlockStore
-	pages     PageLookup
-	contents  ContentLookup
-	questions QuestionLookup
+	checkContentReference func(context.Context, uuid.UUID, string) error
+	logger                *zap.Logger
+	querier               BlockStore
+	pages                 PageLookup
+	contents              ContentLookup
+	questions             QuestionLookup
+}
+
+func (s *BlockService) WithContentReferenceAccess(check func(context.Context, uuid.UUID, string) error) *BlockService {
+	s.checkContentReference = check
+	return s
 }
 
 func NewBlockService(querier BlockStore, pages PageLookup, contents ContentLookup, questions QuestionLookup, logger *zap.Logger) *BlockService {
@@ -115,13 +121,23 @@ func (s *BlockService) listByPage(ctx context.Context, pageID uuid.UUID) ([]Bloc
 	return s.toBlocks(ctx, rows)
 }
 
-// guardBlockMutation resolves a block's page to its course, then applies guardLegacyMutation.
-func guardBlockMutation(ctx context.Context, pq PageQuerier, pageID uuid.UUID, logger *zap.Logger) error {
+// guardPageMutation locks the parent course and revalidates the page before any write.
+func guardPageMutation(ctx context.Context, pq PageQuerier, pageID uuid.UUID, logger *zap.Logger) error {
 	page, err := pq.GetPageByID(ctx, pageID)
 	if err != nil {
 		return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), logger, "get page")
 	}
-	return guardLegacyMutation(ctx, pq, page.CourseID)
+	if err := guardLegacyMutation(ctx, pq, page.CourseID, logger); err != nil {
+		return err
+	}
+	current, err := pq.GetPageByID(ctx, pageID)
+	if err != nil {
+		return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), logger, "revalidate page")
+	}
+	if current.CourseID != page.CourseID {
+		return handlerutil.NewNotFoundError("pages", "id", pageID.String(), "")
+	}
+	return nil
 }
 
 func (s *BlockService) Create(ctx context.Context, pageID uuid.UUID, req BlockRequest) (Block, error) {
@@ -137,7 +153,7 @@ func (s *BlockService) Create(ctx context.Context, pageID uuid.UUID, req BlockRe
 
 	var row PageBlock
 	err := s.querier.WithinTx(ctx, func(pq PageQuerier, bq BlockQuerier) error {
-		if err := guardBlockMutation(ctx, pq, pageID, s.logger); err != nil {
+		if err := guardPageMutation(ctx, pq, pageID, s.logger); err != nil {
 			return err
 		}
 		var err error
@@ -172,7 +188,7 @@ func (s *BlockService) Update(ctx context.Context, pageID, blockID uuid.UUID, re
 	if err := validateDisplayOrder(req.DisplayOrder, errInvalidBlockPayload); err != nil {
 		return Block{}, err
 	}
-	if err := s.ensureBlockBelongsToPage(ctx, pageID, blockID); err != nil {
+	if err := ensureBlockBelongsToPage(ctx, s.querier, pageID, blockID, s.logger); err != nil {
 		return Block{}, err
 	}
 	if err := s.validateResource(ctx, req.Type, req.ResourceID); err != nil {
@@ -181,7 +197,10 @@ func (s *BlockService) Update(ctx context.Context, pageID, blockID uuid.UUID, re
 
 	var row PageBlock
 	err := s.querier.WithinTx(ctx, func(pq PageQuerier, bq BlockQuerier) error {
-		if err := guardBlockMutation(ctx, pq, pageID, s.logger); err != nil {
+		if err := guardPageMutation(ctx, pq, pageID, s.logger); err != nil {
+			return err
+		}
+		if err := ensureBlockBelongsToPage(ctx, bq, pageID, blockID, s.logger); err != nil {
 			return err
 		}
 		var err error
@@ -216,7 +235,7 @@ func (s *BlockService) Update(ctx context.Context, pageID, blockID uuid.UUID, re
 // indistinguishable from a missing one without a second, racy lookup.
 func (s *BlockService) Delete(ctx context.Context, pageID, blockID uuid.UUID) error {
 	err := s.querier.WithinTx(ctx, func(pq PageQuerier, bq BlockQuerier) error {
-		if err := guardBlockMutation(ctx, pq, pageID, s.logger); err != nil {
+		if err := guardPageMutation(ctx, pq, pageID, s.logger); err != nil {
 			return err
 		}
 		rows, err := bq.DeleteBlock(ctx, DeleteBlockParams{ID: blockID, PageID: pageID})
@@ -239,11 +258,11 @@ func (s *BlockService) Reorder(ctx context.Context, pageID uuid.UUID, blockIDs [
 	// The parent lock serializes membership changes before the transaction reads
 	// and validates the complete PageBlock set.
 	err := s.querier.WithinTx(ctx, func(pageQuerier PageQuerier, blockQuerier BlockQuerier) error {
+		if err := guardPageMutation(ctx, pageQuerier, pageID, s.logger); err != nil {
+			return err
+		}
 		if _, err := blockQuerier.LockPageForBlockReorder(ctx, pageID); err != nil {
 			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), s.logger, "lock page for block reorder")
-		}
-		if err := guardBlockMutation(ctx, pageQuerier, pageID, s.logger); err != nil {
-			return err
 		}
 
 		existing, err := blockQuerier.ListBlocksByPage(ctx, pageID)
@@ -291,6 +310,13 @@ func (s *BlockService) Reorder(ctx context.Context, pageID uuid.UUID, blockIDs [
 func (s *BlockService) validateResource(ctx context.Context, blockType string, resourceID uuid.UUID) error {
 	switch blockType {
 	case BlockTypeText, BlockTypeMedia:
+		if s.checkContentReference != nil {
+			err := s.checkContentReference(ctx, resourceID, blockType)
+			if isNotFound(err) {
+				return fmt.Errorf("%w: resourceId %s is not available for this block", errInvalidBlockPayload, resourceID)
+			}
+			return err
+		}
 		item, err := s.contents.GetContent(ctx, resourceID)
 		if err != nil {
 			if isNotFound(err) {
@@ -361,10 +387,10 @@ func (s *BlockService) ensurePageExists(ctx context.Context, pageID uuid.UUID) e
 	return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), s.logger, "get page")
 }
 
-func (s *BlockService) ensureBlockBelongsToPage(ctx context.Context, pageID, blockID uuid.UUID) error {
-	row, err := s.querier.GetBlockByID(ctx, blockID)
+func ensureBlockBelongsToPage(ctx context.Context, q BlockQuerier, pageID, blockID uuid.UUID, logger *zap.Logger) error {
+	row, err := q.GetBlockByID(ctx, blockID)
 	if err != nil {
-		return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), s.logger, "get page block")
+		return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), logger, "get page block")
 	}
 	if row.PageID != pageID {
 		return handlerutil.NewNotFoundError("page_blocks", "id", blockID.String(), "")

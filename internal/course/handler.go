@@ -13,6 +13,7 @@ import (
 
 	"sciedu-backend/internal/auth"
 	"sciedu-backend/internal/materials"
+	"sciedu-backend/internal/resourcecreate"
 
 	databaseutil "github.com/NYCU-SDC/summer/pkg/database"
 	handlerutil "github.com/NYCU-SDC/summer/pkg/handler"
@@ -42,6 +43,8 @@ const (
 )
 
 type Handler struct {
+	createCourse  func(context.Context, resourcecreate.Scope, CreateParams) (resourcecreate.Response, error)
+	catalog       func(context.Context) (map[string]bool, error)
 	service       *Service
 	publisher     StatusPublisher
 	logger        *zap.Logger
@@ -50,18 +53,26 @@ type Handler struct {
 	validator     *validator.Validate
 }
 
+type courseListItem struct {
+	courseResponse
+	Editable          bool    `json:"editable"`
+	EditBlockedReason *string `json:"editBlockedReason"`
+}
 type courseResponse struct {
-	ID          uuid.UUID    `json:"id"`
-	Code        string       `json:"code"`
-	Title       string       `json:"title"`
-	Description *string      `json:"description,omitempty"`
-	Status      CourseStatus `json:"status"`
-	CreatedAt   time.Time    `json:"createdAt"`
-	UpdatedAt   time.Time    `json:"updatedAt"`
+	Revision     int64                  `json:"revision"`
+	Presentation json.RawMessage        `json:"presentation,omitempty"`
+	Preset       *materials.PresetState `json:"preset,omitempty"`
+	ID           uuid.UUID              `json:"id"`
+	Code         string                 `json:"code"`
+	Title        string                 `json:"title"`
+	Description  *string                `json:"description,omitempty"`
+	Status       CourseStatus           `json:"status"`
+	CreatedAt    time.Time              `json:"createdAt"`
+	UpdatedAt    time.Time              `json:"updatedAt"`
 }
 
 type paginatedCoursesResponse struct {
-	Items       []courseResponse `json:"items"`
+	Items       []courseListItem `json:"items"`
 	TotalPages  int32            `json:"totalPages"`
 	TotalItems  int32            `json:"totalItems"`
 	CurrentPage int32            `json:"currentPage"`
@@ -96,6 +107,12 @@ func NewHandler(service *Service, publisher StatusPublisher, logger *zap.Logger)
 		logger:    logger,
 		v2Writer:  problemutil.NewWithMapping(materials.ProblemMapping),
 		problemWriter: problemutil.NewWithMapping(func(err error) problemutil.Problem {
+			if problem := resourcecreate.Problem(err); problem.Status != 0 {
+				return problem
+			}
+			if errors.Is(err, materials.ErrCourseNotEditable) || errors.Is(err, materials.ErrRevisionConflict) {
+				return materials.ProblemMapping(err)
+			}
 			var syntaxErr *json.SyntaxError
 			var typeErr *json.UnmarshalTypeError
 			switch {
@@ -154,9 +171,11 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items := make([]courseResponse, 0, len(page.Items))
+	items := make([]courseListItem, 0, len(page.Items))
+	ids := h.presetIDs(ctx, page.Items)
 	for _, item := range page.Items {
-		items = append(items, courseResponse(item))
+		editable, reason := materials.ProjectEditability(string(item.UsageState))
+		items = append(items, courseListItem{responseFor(item, ids), editable, reason})
 	}
 	handlerutil.WriteJSONResponse(w, http.StatusOK, paginatedCoursesResponse{
 		Items:       items,
@@ -178,12 +197,21 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	record, err := h.service.Create(ctx, CreateParams(request))
+	scope, err := resourcecreate.ScopeFromRequest(r)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
-	handlerutil.WriteJSONResponse(w, http.StatusCreated, courseResponse(record))
+	if h.createCourse == nil {
+		h.problemWriter.WriteError(ctx, w, errors.New("course creation unavailable"), logger)
+		return
+	}
+	result, err := h.createCourse(ctx, scope, CreateParams(request))
+	if err != nil {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+	resourcecreate.WriteResponse(w, result)
 }
 
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +233,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
-	handlerutil.WriteJSONResponse(w, http.StatusOK, courseResponse(record))
+	handlerutil.WriteJSONResponse(w, http.StatusOK, responseFor(record, h.presetIDs(ctx, []Record{record})))
 }
 
 func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +258,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
-	handlerutil.WriteJSONResponse(w, http.StatusOK, courseResponse(record))
+	handlerutil.WriteJSONResponse(w, http.StatusOK, responseFor(record, h.presetIDs(ctx, []Record{record})))
 }
 
 func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
@@ -244,8 +272,8 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Read the body once (v2 needs the raw bytes), then feed a copy to the shared parse.
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxStatusBodyBytes))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxStatusBodyBytes+1))
+	if err != nil || len(raw) > maxStatusBodyBytes || !json.Valid(raw) {
 		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: cannot read request body", errInvalidCoursePayload), logger)
 		return
 	}
@@ -268,12 +296,12 @@ func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	record, err := h.service.UpdateStatus(ctx, id, request.Status)
+	record, err := h.service.UpdateStatus(ctx, id, request.Status, request.ExpectedRevision)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
-	handlerutil.WriteJSONResponse(w, http.StatusOK, courseResponse(record))
+	handlerutil.WriteJSONResponse(w, http.StatusOK, responseFor(record, h.presetIDs(ctx, []Record{record})))
 }
 
 // updateStatusV2 requires actor + Idempotency-Key + expectedRevision, then
@@ -285,11 +313,11 @@ func (h *Handler) updateStatusV2(ctx context.Context, w http.ResponseWriter, r *
 		return
 	}
 	key, err := handlerutil.ParseUUID(r.Header.Get("Idempotency-Key"))
-	if err != nil {
+	if err != nil || len(r.Header.Values("Idempotency-Key")) != 1 {
 		h.v2Writer.WriteError(ctx, w, fmt.Errorf("%w: a valid Idempotency-Key header is required", materials.ErrInvalidInput), logger)
 		return
 	}
-	if request.ExpectedRevision == nil {
+	if request.ExpectedRevision == nil || *request.ExpectedRevision < 1 {
 		h.v2Writer.WriteError(ctx, w, fmt.Errorf("%w: expectedRevision is required for v2 courses", materials.ErrInvalidInput), logger)
 		return
 	}
@@ -357,4 +385,44 @@ func parseIntQuery(raw string, present bool, fallback int32) (int32, error) {
 		return 0, err
 	}
 	return int32(value), nil
+}
+
+func (h *Handler) WithCreation(runner *resourcecreate.Runner) *Handler {
+	h.createCourse = func(ctx context.Context, scope resourcecreate.Scope, params CreateParams) (resourcecreate.Response, error) {
+		return h.service.createIdempotent(ctx, runner, scope, params)
+	}
+	return h
+}
+func (h *Handler) WithPresetCatalog(fetch func(context.Context) (map[string]bool, error)) *Handler {
+	h.catalog = fetch
+	return h
+}
+func (h *Handler) presetIDs(ctx context.Context, records []Record) map[string]bool {
+	for _, r := range records {
+		if r.PresetID != nil && h.catalog != nil {
+			ids, err := h.catalog(ctx)
+			if err == nil {
+				return ids
+			}
+			break
+		}
+	}
+	return nil
+}
+func responseFor(r Record, ids map[string]bool) courseResponse {
+	result := courseResponse{ID: r.ID, Code: r.Code, Title: r.Title, Description: r.Description, Status: r.Status, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Revision: r.Revision, Presentation: r.Presentation}
+	if r.PresetSelection != "" {
+		result.Preset = &materials.PresetState{Selection: r.PresetSelection, PresetID: r.PresetID}
+		if r.PresetID != nil {
+			availability := "UNKNOWN"
+			if ids != nil {
+				availability = "REMOVED"
+				if ids[*r.PresetID] {
+					availability = "AVAILABLE"
+				}
+			}
+			result.Preset.Availability = &availability
+		}
+	}
+	return result
 }

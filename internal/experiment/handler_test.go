@@ -19,6 +19,7 @@ import (
 )
 
 type fakeHandlerService struct {
+	HandlerService
 	listFn              func(ctx context.Context, input ListInput) (ExperimentPage, error)
 	currentFn           func(ctx context.Context, studentID uuid.UUID) (CurrentExperiment, error)
 	createFn            func(ctx context.Context, createdBy uuid.UUID, params EditableParams) (Record, error)

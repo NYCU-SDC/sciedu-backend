@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/resourcecreate"
 
 	middlewareutil "github.com/NYCU-SDC/summer/pkg/middleware"
 	"github.com/google/uuid"
@@ -37,7 +38,7 @@ func newCourseAPI(t *testing.T, pool *pgxpool.Pool, actorID uuid.UUID, roles ...
 	roleQuerier := courseIntegrationRoleQuerier{roles: roles}
 	store := NewStore(pool)
 	service := NewService(store, roleQuerier, store, zap.NewNop())
-	handler := NewHandler(service, nil, zap.NewNop())
+	handler := NewHandler(service, nil, zap.NewNop()).WithCreation(resourcecreate.NewRunner(pool))
 	set := middlewareutil.NewSet(func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			next(w, r.WithContext(auth.ContextWithUserID(r.Context(), actorID)))
@@ -52,6 +53,9 @@ func callCourseAPI(t *testing.T, mux *http.ServeMux, method, target, body string
 	t.Helper()
 
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
+	if method == http.MethodPost {
+		request.Header.Set("Idempotency-Key", uuid.NewString())
+	}
 	if body != "" {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -131,11 +135,23 @@ func TestAPICourseLifecycleAndList(t *testing.T) {
 	assert.Equal(t, prefix+"Advanced Biology", updated.Title)
 	assert.Equal(t, "updated description", *updated.Description)
 	assert.Equal(t, CourseStatusDRAFT, updated.Status)
+	require.EqualValues(t, 2, updated.Revision)
+	for _, tc := range []struct {
+		revision int
+		status   int
+	}{{0, 400}, {1, 409}} {
+		code, body = callCourseAPI(t, manager, http.MethodPut, "/api/courses/"+first.ID.String()+"/status", fmt.Sprintf(`{"status":"PUBLISHED","expectedRevision":%d}`, tc.revision))
+		require.Equal(t, tc.status, code, string(body))
+		if tc.status == 409 {
+			require.Contains(t, string(body), "REVISION_CONFLICT")
+		}
+	}
 
 	code, body = callCourseAPI(t, manager, http.MethodPut, "/api/courses/"+first.ID.String()+"/status", `{"status":"PUBLISHED"}`)
 	require.Equal(t, http.StatusOK, code, "response body: %s", body)
 	published := decodeCourseResponse(t, body)
 	assert.Equal(t, CourseStatusPUBLISHED, published.Status)
+	require.EqualValues(t, 3, published.Revision)
 
 	code, body = callCourseAPI(t, manager, http.MethodGet, "/api/courses/"+first.ID.String(), "")
 	require.Equal(t, http.StatusOK, code, "response body: %s", body)
@@ -172,6 +188,9 @@ func TestAPICourseLifecycleAndList(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, code, "response body: %s", body)
 
 	studentID := seedCourseAPIStudentAccess(t, pool, first.ID)
+	code, body = callCourseAPI(t, manager, http.MethodPut, "/api/courses/"+first.ID.String(), `{"code":"blocked","title":"blocked"}`)
+	require.Equal(t, 409, code, string(body))
+	require.Contains(t, string(body), "COURSE_NOT_EDITABLE")
 	student := newCourseAPI(t, pool, studentID, auth.STUDENT)
 	code, body = callCourseAPI(t, student, http.MethodGet, "/api/courses/"+first.ID.String(), "")
 	require.Equal(t, http.StatusOK, code, "response body: %s", body)

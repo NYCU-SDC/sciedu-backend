@@ -31,3 +31,15 @@ CREATE TABLE IF NOT EXISTS course_retired_ids (
     retired_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (course_id, retired_id)
 );
+
+ALTER TABLE idempotency_records ADD COLUMN pending_content_ids uuid[] NOT NULL DEFAULT '{}';
+CREATE TABLE page_context_texts (
+    page_id uuid NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    text_content_id uuid NOT NULL REFERENCES contents(id),
+    PRIMARY KEY (page_id, text_content_id)
+);
+CREATE TABLE media_resource_lifecycle (
+    content_id uuid PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+    orphaned_at timestamptz NOT NULL,
+    retired_at timestamptz
+);

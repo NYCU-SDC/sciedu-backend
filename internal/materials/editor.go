@@ -24,7 +24,7 @@ type EditorDocument struct {
 	Description       *string         `json:"description,omitempty"`
 	Status            string          `json:"status"`
 	Presentation      json.RawMessage `json:"presentation"`
-	Preset            presetState     `json:"preset"`
+	Preset            PresetState     `json:"preset"`
 	Pages             []editorPage    `json:"pages"`
 	Resources         resources       `json:"resources"`
 	Editable          bool            `json:"editable"`
@@ -39,7 +39,7 @@ type warning struct {
 	Message string `json:"message"`
 }
 
-type presetState struct {
+type PresetState struct {
 	Selection    string  `json:"selection"`
 	PresetID     *string `json:"presetId"`
 	Availability *string `json:"availability"`
@@ -91,14 +91,20 @@ type questionOption struct {
 	Label   string    `json:"label"`
 }
 
-// Stub: metadata (mime/size/width/height/sha256) not persisted yet; TE-02 owns it.
 type mediaResource struct {
-	ID   uuid.UUID `json:"id"`
-	Type string    `json:"type"`
-	URL  string    `json:"url"`
+	MIMEType  string    `json:"mimeType"`
+	SizeBytes int64     `json:"sizeBytes"`
+	Width     int32     `json:"width,omitempty"`
+	Height    int32     `json:"height,omitempty"`
+	SHA256    string    `json:"sha256,omitempty"`
+	ID        uuid.UUID `json:"id"`
+	Type      string    `json:"type"`
+	URL       string    `json:"url"`
 }
 
 type documentParts struct {
+	usage    string
+	media    map[uuid.UUID]mediaResource
 	header   Course
 	pages    []ListPagesForDocumentRow
 	blocks   []PageBlock
@@ -146,7 +152,7 @@ func collectReferenceIDs(pages []ListPagesForDocumentRow, blocks []PageBlock) (c
 
 func assembleDocument(p documentParts) (EditorDocument, error) {
 	if len(p.header.Presentation) == 0 {
-		// Legacy course (no v2 presentation); projection is not implemented yet.
+		// Only assembled v2 snapshots reach this layer.
 		return EditorDocument{}, ErrUnsupportedVersion
 	}
 
@@ -213,6 +219,9 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 				}
 			}
 		}
+		if blocksByPage[pg.ID] == nil {
+			blocksByPage[pg.ID] = []editorBlock{}
+		}
 		pages = append(pages, editorPage{
 			ID:           pg.ID,
 			Title:        pg.Title,
@@ -224,12 +233,12 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 		})
 	}
 
-	res, err := buildResources(contentByID, optionsByQuestion, p.question, referencedText, referencedMedia, referencedQuestion)
+	res, err := buildResources(p.media, contentByID, optionsByQuestion, p.question, referencedText, referencedMedia, referencedQuestion)
 	if err != nil {
 		return EditorDocument{}, err
 	}
 
-	editable, blockedReason := projectEditability(p.header)
+	editable, blockedReason := ProjectEditability(p.usage)
 	doc := EditorDocument{
 		SchemaVersion:     2,
 		ID:                p.header.ID,
@@ -252,14 +261,19 @@ func assembleDocument(p documentParts) (EditorDocument, error) {
 	return doc, nil
 }
 
-// projectEditability maps TE-03's courses.usage_state (NEVER_USED/USED/
-// UNCONFIRMED) to editable + editBlockedReason.
-func projectEditability(_ Course) (editable bool, blockedReason *string) {
-	// TODO(TE-03): read courses.usage_state; not in schema yet, so treat as editable.
-	return true, nil
+func ProjectEditability(usage string) (bool, *string) {
+	if usage == "NEVER_USED" {
+		return true, nil
+	}
+	reason := "LEGACY_USAGE_UNCONFIRMED"
+	if usage == "USED" {
+		reason = "FORMALLY_USED"
+	}
+	return false, &reason
 }
 
 func buildResources(
+	metadata map[uuid.UUID]mediaResource,
 	contentByID map[uuid.UUID]Content,
 	optionsByQuestion map[uuid.UUID][]questionOption,
 	questionRows []ListQuestionsByIDsRow,
@@ -269,7 +283,7 @@ func buildResources(
 	texts := make([]textResource, 0, len(referencedText))
 	for id := range referencedText {
 		content, ok := contentByID[id]
-		if !ok {
+		if !ok || content.Type != "TEXT" {
 			return resources{}, fmt.Errorf("%w: missing text content %s", ErrInvalidReference, id)
 		}
 		totalTextBytes += len(content.Content)
@@ -281,7 +295,12 @@ func buildResources(
 
 	media := make([]mediaResource, 0, len(referencedMedia))
 	for id := range referencedMedia {
-		media = append(media, mediaResource{ID: id, Type: "MEDIA", URL: mediaURLPrefix + id.String()})
+		item, ok := metadata[id]
+		if !ok {
+			return resources{}, fmt.Errorf("%w: missing media metadata %s", ErrInvalidReference, id)
+		}
+		item.ID, item.Type, item.URL = id, "MEDIA", mediaURLPrefix+id.String()
+		media = append(media, item)
 	}
 
 	questionByID := make(map[uuid.UUID]ListQuestionsByIDsRow, len(questionRows))
@@ -294,9 +313,16 @@ func buildResources(
 		if !ok {
 			return resources{}, fmt.Errorf("%w: missing question %s", ErrInvalidReference, id)
 		}
-		opts := optionsByQuestion[id]
-		if opts == nil {
-			opts = []questionOption{}
+		opts := []questionOption{}
+		if q.Type == "CHOICE" {
+			opts = append(opts, optionsByQuestion[id]...)
+		}
+		totalTextBytes += len(q.Content)
+		for _, opt := range opts {
+			totalTextBytes += len(opt.Content) + len(opt.Label)
+		}
+		if totalTextBytes > maxHydratedTextBytes {
+			return resources{}, ErrDocumentTooLarge
 		}
 		questions = append(questions, questionResource{
 			ID:      id,
@@ -310,8 +336,8 @@ func buildResources(
 	return resources{Texts: texts, Questions: questions, Media: media}, nil
 }
 
-func buildPresetState(selection string, presetID pgtype.Text) presetState {
-	ps := presetState{Selection: selection}
+func buildPresetState(selection string, presetID pgtype.Text) PresetState {
+	ps := PresetState{Selection: selection}
 	if selection == "SELECTED" && presetID.Valid {
 		id := presetID.String
 		ps.PresetID = &id
@@ -331,4 +357,34 @@ func rawOrNull(b []byte) json.RawMessage {
 		return json.RawMessage("null")
 	}
 	return json.RawMessage(b)
+}
+
+// Recheck documents written by older deployments before publishing or copying.
+// Hydration alone does not establish that every node targets the right block.
+func validateStoredDocument(parts documentParts) error {
+	editor, err := assembleDocument(parts)
+	if err != nil {
+		return err
+	}
+	in := documentInput{SchemaVersion: 2, Code: editor.Code, Title: editor.Title, Description: editor.Description, Presentation: editor.Presentation}
+	for _, pg := range editor.Pages {
+		page := pageInput{ID: pg.ID, Title: pg.Title, Presentation: pg.Presentation}
+		for _, b := range pg.Blocks {
+			page.Blocks = append(page.Blocks, blockInput{ID: b.ID, Type: b.Type, ResourceID: b.ResourceID, Required: b.Required})
+		}
+		in.Pages = append(in.Pages, page)
+	}
+	if err := validatePresentations(in); err != nil {
+		return err
+	}
+	normalized, err := validateAndNormalize(in, parts.header)
+	if err != nil {
+		return err
+	}
+	for _, q := range editor.Resources.Questions {
+		if normalized.questionTypes[q.ID] != q.Type {
+			return ErrInvalidInputType
+		}
+	}
+	return nil
 }

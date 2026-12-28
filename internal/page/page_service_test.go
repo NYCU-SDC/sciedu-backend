@@ -35,7 +35,7 @@ func TestPageServiceReadAuthorization(t *testing.T) {
 		}
 		courses := &fakeCourseLookup{}
 
-		pages, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
+		pages, _, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -59,7 +59,7 @@ func TestPageServiceReadAuthorization(t *testing.T) {
 			},
 		}
 
-		_, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
+		_, _, err := newPageService(querier, courses).ListByCourseForActor(t.Context(), actorID, courseID)
 		if !errors.Is(err, handlerutil.ErrForbidden) {
 			t.Fatalf("expected forbidden, got %v", err)
 		}
@@ -160,7 +160,7 @@ func TestPageServiceCreate_TableDriven(t *testing.T) {
 		{
 			name:      "creates page when course exists",
 			courses:   &fakeCourseLookup{},
-			wantCalls: []string{"CreatePage"},
+			wantCalls: []string{"LockCourseForPageReorder", "CreatePage"},
 		},
 		{
 			name: "returns not found when course is missing",
@@ -177,7 +177,7 @@ func TestPageServiceCreate_TableDriven(t *testing.T) {
 			name:         "accepts the maximum int32 display order",
 			courses:      &fakeCourseLookup{},
 			displayOrder: 2147483647,
-			wantCalls:    []string{"CreatePage"},
+			wantCalls:    []string{"LockCourseForPageReorder", "CreatePage"},
 		},
 		{
 			name:         "rejects a negative display order",
@@ -382,8 +382,8 @@ func TestPageServiceDeleteReturnsNotFound(t *testing.T) {
 	if !isNotFoundError(err) {
 		t.Fatalf("expected a not found error, got %v", err)
 	}
-	wantCalls := []string{"DeletePage"}
-	if len(querier.calls) != len(wantCalls) || querier.calls[0] != wantCalls[0] {
+	wantCalls := []string{"LockCourseForPageReorder", "DeletePage"}
+	if len(querier.calls) != len(wantCalls) || querier.calls[0] != wantCalls[0] || querier.calls[1] != wantCalls[1] {
 		t.Fatalf("expected calls %v, got %v", wantCalls, querier.calls)
 	}
 }

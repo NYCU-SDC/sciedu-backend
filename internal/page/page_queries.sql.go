@@ -36,7 +36,7 @@ func (q *Queries) CourseHasPresentation(ctx context.Context, id uuid.UUID) (bool
 const createPage = `-- name: CreatePage :one
 INSERT INTO pages (course_id, title, display_order)
 VALUES ($1, $2, $3)
-RETURNING id, course_id, title, display_order, presentation, created_at, updated_at
+RETURNING id, course_id, title, display_order, created_at, updated_at, presentation
 `
 
 type CreatePageParams struct {
@@ -53,9 +53,9 @@ func (q *Queries) CreatePage(ctx context.Context, arg CreatePageParams) (Page, e
 		&i.CourseID,
 		&i.Title,
 		&i.DisplayOrder,
-		&i.Presentation,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Presentation,
 	)
 	return i, err
 }
@@ -86,7 +86,7 @@ func (q *Queries) DeletePage(ctx context.Context, id uuid.UUID) (int64, error) {
 }
 
 const getPageByID = `-- name: GetPageByID :one
-SELECT id, course_id, title, display_order, presentation, created_at, updated_at
+SELECT id, course_id, title, display_order, created_at, updated_at, presentation
 FROM pages
 WHERE id = $1
 `
@@ -99,15 +99,27 @@ func (q *Queries) GetPageByID(ctx context.Context, id uuid.UUID) (Page, error) {
 		&i.CourseID,
 		&i.Title,
 		&i.DisplayOrder,
-		&i.Presentation,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Presentation,
 	)
 	return i, err
 }
 
+const legacyCourseEditable = `-- name: LegacyCourseEditable :one
+SELECT EXISTS (SELECT 1 FROM courses WHERE id = $1 AND usage_state = 'NEVER_USED')
+`
+
+// The caller already holds the course lock. Missing history is not proof of editability.
+func (q *Queries) LegacyCourseEditable(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, legacyCourseEditable, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listPagesByCourse = `-- name: ListPagesByCourse :many
-SELECT id, course_id, title, display_order, presentation, created_at, updated_at
+SELECT id, course_id, title, display_order, created_at, updated_at, presentation
 FROM pages
 WHERE course_id = $1
 ORDER BY display_order
@@ -127,9 +139,9 @@ func (q *Queries) ListPagesByCourse(ctx context.Context, courseID uuid.UUID) ([]
 			&i.CourseID,
 			&i.Title,
 			&i.DisplayOrder,
-			&i.Presentation,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Presentation,
 		); err != nil {
 			return nil, err
 		}
@@ -164,7 +176,7 @@ SET display_order = data.ord - 1,
 FROM unnest($2::uuid[]) WITH ORDINALITY AS data(id, ord)
 WHERE pages.id = data.id
   AND pages.course_id = $1
-RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.presentation, pages.created_at, pages.updated_at
+RETURNING pages.id, pages.course_id, pages.title, pages.display_order, pages.created_at, pages.updated_at, pages.presentation
 `
 
 type SetPageOrdersParams struct {
@@ -188,9 +200,9 @@ func (q *Queries) SetPageOrders(ctx context.Context, arg SetPageOrdersParams) ([
 			&i.CourseID,
 			&i.Title,
 			&i.DisplayOrder,
-			&i.Presentation,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Presentation,
 		); err != nil {
 			return nil, err
 		}
@@ -208,7 +220,7 @@ SET title = $2,
     display_order = $3,
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, course_id, title, display_order, presentation, created_at, updated_at
+RETURNING id, course_id, title, display_order, created_at, updated_at, presentation
 `
 
 type UpdatePageParams struct {
@@ -225,9 +237,9 @@ func (q *Queries) UpdatePage(ctx context.Context, arg UpdatePageParams) (Page, e
 		&i.CourseID,
 		&i.Title,
 		&i.DisplayOrder,
-		&i.Presentation,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Presentation,
 	)
 	return i, err
 }

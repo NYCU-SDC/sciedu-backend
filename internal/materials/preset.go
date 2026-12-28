@@ -7,8 +7,7 @@ type PresetCatalog interface {
 	Lookup(ctx context.Context, presetID string) (available bool, err error)
 }
 
-// unreachablePresetCatalog is the default until the SciLLM catalog is wired: it
-// never verifies, so a first/changed preset returns 503 instead of pretending.
+// Fail closed for new selections when a service has no catalog configured.
 type unreachablePresetCatalog struct{}
 
 func (unreachablePresetCatalog) Lookup(context.Context, string) (bool, error) {
@@ -18,30 +17,40 @@ func (unreachablePresetCatalog) Lookup(context.Context, string) (bool, error) {
 // checkPreset gates a save's preset: a first/changed SELECTED must verify
 // (missing -> 422, unreachable -> 503); an unchanged one saves with a warning
 // when removed or unverifiable.
-func (s *Service) checkPreset(ctx context.Context, doc normalizedDoc) ([]warning, error) {
-	if doc.presetSelection != "SELECTED" || doc.presetID == nil {
-		return nil, nil
-	}
-
-	available, err := s.catalog.Lookup(ctx, *doc.presetID)
-
-	if doc.presetChanged {
-		if err != nil {
-			return nil, ErrPresetCatalogUnavailable
+func (s *Service) checkPreset(ctx context.Context, doc normalizedDoc) (*string, []warning, error) {
+	availability := s.presetAvailability(ctx, doc.presetSelection, doc.presetID)
+	if availability != nil && doc.presetChanged {
+		switch *availability {
+		case "UNKNOWN":
+			return nil, nil, ErrPresetCatalogUnavailable
+		case "REMOVED":
+			return nil, nil, ErrPresetNotAvailable
 		}
-		if !available {
-			return nil, ErrPresetNotAvailable
-		}
-		return nil, nil
 	}
+	return availability, presetWarnings(availability), nil
+}
 
-	// Unchanged selection: never blocks the save.
-	switch {
-	case err != nil:
-		return []warning{{Code: "PRESET_AVAILABILITY_UNKNOWN", Message: "preset availability could not be verified"}}, nil
-	case !available:
-		return []warning{{Code: "PRESET_REMOVED", Message: "the selected preset is no longer available"}}, nil
-	default:
-		return nil, nil
+func presetWarnings(availability *string) []warning {
+	if availability == nil {
+		return nil
 	}
+	switch *availability {
+	case "UNKNOWN":
+		return []warning{{Code: "PRESET_AVAILABILITY_UNKNOWN", Message: "preset availability could not be verified"}}
+	case "REMOVED":
+		return []warning{{Code: "PRESET_REMOVED", Message: "the selected preset is no longer available"}}
+	}
+	return nil
+}
+
+type presetIDs func(context.Context) (map[string]bool, error)
+
+func (f presetIDs) Lookup(ctx context.Context, id string) (bool, error) {
+	ids, err := f(ctx)
+	return ids[id], err
+}
+
+func (s *Service) WithPresetCatalog(fetch func(context.Context) (map[string]bool, error)) *Service {
+	s.catalog = presetIDs(fetch)
+	return s
 }

@@ -80,3 +80,19 @@ func TestServiceSetStatusArchiveSkipsPublishChecks(t *testing.T) {
 	assert.Equal(t, "ARCHIVED", doc.Status)
 	assert.Equal(t, int64(3), doc.Revision)
 }
+
+func TestStoredDocumentValidationIsAtomic(t *testing.T) {
+	db := newMaterialsIntegrationPool(t)
+	f, svc := seedPublishable(t, db)
+	_, err := db.Exec(t.Context(), `UPDATE pages SET presentation=jsonb_set(presentation,'{nodes,0,children,0,blockId}',to_jsonb(gen_random_uuid())) WHERE id=$1`, f.pageID)
+	require.NoError(t, err)
+	in, _ := statusInput(f, "PUBLISHED", 2, uuid.New())
+	_, err = svc.SetStatus(t.Context(), in)
+	require.ErrorIs(t, err, ErrInvalidReference)
+	cp, _ := copyInput(t, f, f.actorID, "invalid-"+uuid.NewString(), uuid.New())
+	_, err = svc.CopyDocument(t.Context(), cp)
+	require.ErrorIs(t, err, ErrInvalidReference)
+	var unchanged bool
+	require.NoError(t, db.QueryRow(t.Context(), `SELECT revision=2 AND status='DRAFT' AND NOT EXISTS(SELECT 1 FROM courses WHERE code=$2) FROM courses WHERE id=$1`, f.courseID, cp.Request.Code).Scan(&unchanged))
+	require.True(t, unchanged)
+}

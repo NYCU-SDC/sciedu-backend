@@ -5,10 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
+
+	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/resourcecreate"
 
 	databaseutil "github.com/NYCU-SDC/summer/pkg/database"
 	handlerutil "github.com/NYCU-SDC/summer/pkg/handler"
@@ -22,25 +28,34 @@ import (
 
 const defaultUploadDir = "contents"
 const defaultMaxMediaUploadBytes = 200 << 20
+
+// TEXT has no contract-level maximum. This is a transport memory budget.
+const maxTextJSONBytes = 5 << 20
+
+// Allows even escaped UUID bytes and generous JSON framing for 100 IDs.
+const maxTextBatchJSONBytes = 128 << 10
 const maxMultipartFormOverheadBytes = 1 << 20
 
 var maxMediaUploadBytes int64 = defaultMaxMediaUploadBytes
 
 type Handler struct {
+	createMedia   func(context.Context, resourcecreate.Scope, mediaInput) (resourcecreate.Response, error)
+	reads         resourceReader
+	createText    func(context.Context, resourcecreate.Scope, string) (resourcecreate.Response, error)
 	service       HandlerService
 	logger        *zap.Logger
 	problemWriter *problemutil.HttpWriter
 	validator     *validator.Validate
 }
 
-type HandlerService interface {
-	CreateMediaContent(ctx context.Context, upload MediaUploadRequest) (Content, error)
-	GetMediaContent(ctx context.Context, id uuid.UUID) (Content, error)
+type resourceReader interface {
+	MediaDownload(ctx context.Context, id uuid.UUID) (mediaDownload, error)
 	ListTextContents(ctx context.Context, page, pageSize int32) (TextPage, error)
-	CreateTextContent(ctx context.Context, content string) (Content, error)
 	BatchGetTextContents(ctx context.Context, ids []uuid.UUID) ([]Content, error)
 	GetTextContent(ctx context.Context, id uuid.UUID) (Content, error)
-	GetContent(ctx context.Context, id uuid.UUID) (Content, error)
+}
+
+type HandlerService interface {
 	DeleteContent(ctx context.Context, id uuid.UUID) error
 }
 
@@ -76,26 +91,39 @@ func NewHandler(service HandlerService, logger *zap.Logger) *Handler {
 		service: service,
 		logger:  logger,
 		problemWriter: problemutil.NewWithMapping(func(err error) problemutil.Problem {
-			if errors.Is(err, errMediaContentTooLarge) {
+			if problem := resourcecreate.Problem(err); problem.Status != 0 {
+				return problem
+			}
+			if errors.Is(err, errMediaContentTooLarge) || errors.Is(err, errMaterialImagePixelLimit) {
 				return problemutil.Problem{
 					Title:  "Payload Too Large",
 					Status: http.StatusRequestEntityTooLarge,
-					Type:   "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/413",
+					Type:   "urn:sciedu:problem:MEDIA_TOO_LARGE",
 					Detail: err.Error(),
 				}
 			}
-			if errors.Is(err, errInvalidContentPayload) {
+			if errors.Is(err, errUnsupportedMaterialImage) {
+				return problemutil.Problem{Title: "Unsupported Media Type", Status: http.StatusUnsupportedMediaType,
+					Type: "urn:sciedu:problem:UNSUPPORTED_MEDIA", Detail: err.Error()}
+			}
+			if errors.Is(err, errInvalidContentPayload) || errors.Is(err, errInvalidMaterialImage) || errors.Is(err, errEmptyMediaContent) {
 				return problemutil.NewValidateProblem(err.Error())
 			}
-			// Contents referenced elsewhere (today: page_blocks) are protected by ON
-			// DELETE RESTRICT. summer maps neither that nor a plain FK violation.
+			if errors.Is(err, errContentPending) {
+				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict, Type: "urn:sciedu:problem:REQUEST_IN_PROGRESS", Detail: err.Error()}
+			}
+			// Immutable references must be replaced in the document before deletion.
 			if errors.Is(err, errContentReferenced) || errors.Is(err, databaseutil.ErrForeignKeyViolation) {
 				return problemutil.Problem{
 					Title:  "Conflict",
 					Status: http.StatusConflict,
-					Type:   "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/409",
+					Type:   "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED",
 					Detail: errContentReferenced.Error(),
 				}
+			}
+			if errors.Is(err, errContentDeletionUnverified) {
+				return problemutil.Problem{Title: "Conflict", Status: http.StatusConflict,
+					Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: err.Error()}
 			}
 			return problemutil.Problem{}
 		}),
@@ -103,7 +131,7 @@ func NewHandler(service HandlerService, logger *zap.Logger) *Handler {
 	}
 }
 
-func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil.Set) {
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil.Set, authorizer *auth.Authorizer) {
 	handle := func(pattern string, fn http.HandlerFunc) {
 		if middlewares != nil {
 			fn = middlewares.HandlerFunc(fn)
@@ -111,52 +139,67 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, middlewares *middlewareutil
 		mux.HandleFunc(pattern, fn)
 	}
 
-	handle("POST /api/content/media", h.CreateMedia)
-	handle("GET /api/content/media/{id}", h.StreamMedia)
-	handle("GET /api/content/text", h.ListText)
-	handle("POST /api/content/text", h.CreateText)
-	handle("POST /api/content/text/batch", h.BatchGetText)
-	handle("GET /api/content/text/{id}", h.GetText)
-	handle("DELETE /api/content/{id}", h.Delete)
+	manage := authorizer.RequireAnyRole(auth.ADMIN, auth.EXPERIMENTER)
+	handle("POST /api/content/media", manage(h.CreateMedia))
+	if h.reads != nil {
+		handle("GET /api/content/media/{id}", h.StreamMedia)
+		handle("GET /api/content/text", h.ListText)
+		handle("POST /api/content/text/batch", h.BatchGetText)
+		handle("GET /api/content/text/{id}", h.GetText)
+	}
+	handle("POST /api/content/text", manage(h.CreateText))
+	handle("DELETE /api/content/{id}", manage(h.Delete))
+}
+
+func (h *Handler) WithTextCreation(service *Service, runner *resourcecreate.Runner) *Handler {
+	h.createText = func(ctx context.Context, scope resourcecreate.Scope, text string) (resourcecreate.Response, error) {
+		return service.createOwnedText(ctx, runner, scope, text)
+	}
+	return h
+}
+
+func (h *Handler) WithMediaCreation(service *Service, runner *resourcecreate.Runner) *Handler {
+	h.createMedia = func(ctx context.Context, scope resourcecreate.Scope, load mediaInput) (resourcecreate.Response, error) {
+		return service.runMediaCreation(ctx, runner, scope, defaultUploadDir, load)
+	}
+	return h
 }
 
 func (h *Handler) CreateMedia(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxMediaUploadBytes+maxMultipartFormOverheadBytes)
-	file, header, err := r.FormFile("content")
+	scope, err := resourcecreate.ScopeFromRequest(r)
 	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: maximum upload size is %d bytes",
-				errMediaContentTooLarge, maxMediaUploadBytes), logger)
-			return
-		}
-		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: missing multipart field 'content'",
-			errInvalidContentPayload), logger)
+		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
+	if h.createMedia == nil {
+		h.problemWriter.WriteError(ctx, w, errors.New("media creation is not configured"), logger)
+		return
+	}
+	// A context deadline alone cannot interrupt a blocked request-body read.
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(mediaUploadReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		h.problemWriter.WriteError(ctx, w, err, logger)
+		return
+	}
+	bodyRead := false
 	defer func() {
-		if cerr := file.Close(); cerr != nil {
-			logger.Warn("failed to close uploaded multipart file", zap.Error(cerr))
+		if bodyRead {
+			_ = controller.SetReadDeadline(time.Time{})
 		}
 	}()
-
-	ext := sanitizeExt(filepath.Ext(header.Filename))
-	generatedFilename := uuid.NewString() + ext
-	item, err := h.service.CreateMediaContent(ctx, MediaUploadRequest{
-		Content:  file,
-		Filename: generatedFilename,
-		Dir:      defaultUploadDir,
-		MaxBytes: maxMediaUploadBytes,
+	r.Body = http.MaxBytesReader(w, r.Body, maxMediaUploadBytes+maxMultipartFormOverheadBytes)
+	response, err := h.createMedia(ctx, scope, func(dir string, ensureDirectory func() error) (MediaUploadRequest, string, error) {
+		upload, purpose, err := readMediaMultipart(r, dir, ensureDirectory)
+		bodyRead = err == nil
+		return upload, purpose, err
 	})
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
-
-	handlerutil.WriteJSONResponse(w, http.StatusCreated, toContentResponse(item))
+	resourcecreate.WriteResponse(w, response)
 }
 
 func (h *Handler) StreamMedia(w http.ResponseWriter, r *http.Request) {
@@ -169,13 +212,13 @@ func (h *Handler) StreamMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, err := h.service.GetMediaContent(ctx, id)
+	item, err := h.reads.MediaDownload(ctx, id)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
 
-	path := item.Content
+	path := item.path
 	f, err := os.Open(path)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
@@ -193,9 +236,15 @@ func (h *Handler) StreamMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filename := filepath.Base(path)
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	disposition := "attachment"
+	if item.mimeType != "" {
+		disposition = "inline"
+		w.Header().Set("Content-Type", item.mimeType)
+	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": filepath.Base(path)}))
 	w.WriteHeader(http.StatusOK)
 	if _, err := io.Copy(w, f); err != nil {
 		logger.Warn("failed to stream media", zap.Error(err))
@@ -212,7 +261,7 @@ func (h *Handler) ListText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.service.ListTextContents(ctx, page, pageSize)
+	result, err := h.reads.ListTextContents(ctx, page, pageSize)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
@@ -238,19 +287,29 @@ func (h *Handler) CreateText(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := logutil.WithContext(ctx, h.logger)
 
-	var req createTextRequest
-	if err := handlerutil.ParseAndValidateRequestBody(ctx, h.validator, r, &req); err != nil {
+	scope, err := resourcecreate.ScopeFromRequest(r)
+	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
+	var req createTextRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxTextJSONBytes)
+	if err := handlerutil.ParseAndValidateRequestBody(ctx, h.validator, r, &req); err != nil {
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: %v", errInvalidContentPayload, err), logger)
+		return
+	}
 
-	item, err := h.service.CreateTextContent(ctx, req.Content)
+	if h.createText == nil {
+		h.problemWriter.WriteError(ctx, w, errors.New("text creation is not configured"), logger)
+		return
+	}
+	response, err := h.createText(ctx, scope, req.Content)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
 
-	handlerutil.WriteJSONResponse(w, http.StatusCreated, toContentResponse(item))
+	resourcecreate.WriteResponse(w, response)
 }
 
 func (h *Handler) BatchGetText(w http.ResponseWriter, r *http.Request) {
@@ -258,12 +317,13 @@ func (h *Handler) BatchGetText(w http.ResponseWriter, r *http.Request) {
 	logger := logutil.WithContext(ctx, h.logger)
 
 	var req batchTextRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxTextBatchJSONBytes)
 	if err := handlerutil.ParseAndValidateRequestBody(ctx, h.validator, r, &req); err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
+		h.problemWriter.WriteError(ctx, w, fmt.Errorf("%w: %v", errInvalidContentPayload, err), logger)
 		return
 	}
 
-	items, err := h.service.BatchGetTextContents(ctx, req.IDs)
+	items, err := h.reads.BatchGetTextContents(ctx, req.IDs)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
@@ -287,7 +347,7 @@ func (h *Handler) GetText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, err := h.service.GetTextContent(ctx, id)
+	item, err := h.reads.GetTextContent(ctx, id)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
@@ -306,61 +366,40 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, err := h.service.GetContent(ctx, id)
-	if err != nil {
-		h.problemWriter.WriteError(ctx, w, err, logger)
-		return
-	}
-
 	if err := h.service.DeleteContent(ctx, id); err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
-	}
-
-	if enumToString(item.Type) == "MEDIA" {
-		if rmErr := os.Remove(item.Content); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			logger.Warn("failed to remove media file after deleting content", zap.String("path", item.Content), zap.Error(rmErr))
-		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func parsePaginationParams(r *http.Request) (int32, int32, error) {
-	var page, pageSize int32
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: invalid query encoding", errInvalidContentPayload)
+	}
+	page, err := parsePaginationInt(query, "page", defaultPage)
+	if err != nil {
+		return 0, 0, err
+	}
+	pageSize, err := parsePaginationInt(query, "pageSize", defaultPageSize)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, err = textPageOffset(page, pageSize)
+	return page, pageSize, err
+}
 
-	pageRaw := r.URL.Query().Get("page")
-	if pageRaw != "" {
-		parsed, parseErr := strconv.ParseInt(pageRaw, 10, 32)
-		if parseErr != nil {
-			return 0, 0, fmt.Errorf("%w: invalid page query", errInvalidContentPayload)
-		}
-		page = int32(parsed)
+func parsePaginationInt(query url.Values, name string, fallback int32) (int32, error) {
+	if !query.Has(name) {
+		return fallback, nil
 	}
-
-	pageSizeRaw := r.URL.Query().Get("pageSize")
-	if pageSizeRaw != "" {
-		parsed, parseErr := strconv.ParseInt(pageSizeRaw, 10, 32)
-		if parseErr != nil {
-			return 0, 0, fmt.Errorf("%w: invalid pageSize query", errInvalidContentPayload)
-		}
-		pageSize = int32(parsed)
+	value, err := strconv.ParseInt(query.Get(name), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid %s query", errInvalidContentPayload, name)
 	}
-
-	if pageRaw == "" {
-		page = defaultPage
-	}
-	if pageSizeRaw == "" {
-		pageSize = defaultPageSize
-	}
-	if pageSize > maxPageSize {
-		pageSize = maxPageSize
-	}
-	if page < 1 || pageSize < 1 {
-		return 0, 0, fmt.Errorf("%w: page and pageSize must be positive integers", errInvalidContentPayload)
-	}
-
-	return page, pageSize, nil
+	return int32(value), nil
 }
 
 func toContentResponse(c Content) contentResponse {

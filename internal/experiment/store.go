@@ -47,6 +47,7 @@ type Configuration struct {
 }
 
 type Record struct {
+	CoursesFrozen    bool
 	ID               uuid.UUID
 	CreatedBy        uuid.UUID
 	Name             string
@@ -78,18 +79,22 @@ type ParticipantAssignment struct {
 }
 
 type AssignedCourse struct {
-	ID          uuid.UUID
-	Code        string
-	Title       string
-	Description *string
-	Status      CourseStatus
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	Revision     int64           `json:"revision,omitempty"`
+	Presentation json.RawMessage `json:"presentation,omitempty"`
+
+	Preset      *PresetState `json:"preset,omitempty"`
+	ID          uuid.UUID    `json:"id"`
+	Code        string       `json:"code"`
+	Title       string       `json:"title"`
+	Description *string      `json:"description,omitempty"`
+	Status      CourseStatus `json:"status"`
+	CreatedAt   time.Time    `json:"createdAt"`
+	UpdatedAt   time.Time    `json:"updatedAt"`
 }
 
 type CourseAssignment struct {
-	Course   AssignedCourse
-	LinkedAt time.Time
+	Course   AssignedCourse `json:"course"`
+	LinkedAt time.Time      `json:"linkedAt"`
 }
 
 type ListFilter struct {
@@ -229,10 +234,13 @@ func (s *Store) ListCourses(ctx context.Context, experimentID uuid.UUID, limit i
 
 	assignments := make([]CourseAssignment, 0, len(rows))
 	for _, row := range rows {
-		assignments = append(assignments, courseAssignment(
+		assignment := courseAssignment(
 			row.ID, row.Code, row.Title, row.Description, row.Status,
 			row.CreatedAt, row.UpdatedAt, row.LinkedAt,
-		))
+		)
+		assignment.Course.Revision, assignment.Course.Presentation = row.Revision, row.Presentation
+		assignment.Course.Preset = storedPreset(row.PresetSelection, textPtr(row.PresetID))
+		assignments = append(assignments, assignment)
 	}
 	return assignments, nil
 }
@@ -279,10 +287,9 @@ func (s *Store) ListStudentCourses(ctx context.Context, experimentID uuid.UUID, 
 
 	assignments := make([]CourseAssignment, 0, len(rows))
 	for _, row := range rows {
-		assignments = append(assignments, courseAssignment(
-			row.ID, row.Code, row.Title, row.Description, row.Status,
-			row.CreatedAt, row.UpdatedAt, row.LinkedAt,
-		))
+		assignment := courseAssignment(row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt, row.LinkedAt)
+		assignment.Course.Revision, assignment.Course.Presentation = row.Revision, row.Presentation
+		assignments = append(assignments, assignment)
 	}
 	return assignments, nil
 }
@@ -314,9 +321,9 @@ func (s *Store) ListCurrentCourses(ctx context.Context, experimentID uuid.UUID) 
 	}
 	courses := make([]AssignedCourse, 0, len(rows))
 	for _, row := range rows {
-		courses = append(courses, assignedCourse(
-			row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt,
-		))
+		course := assignedCourse(row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt)
+		course.Revision, course.Presentation = row.Revision, row.Presentation
+		courses = append(courses, course)
 	}
 	return courses, nil
 }
@@ -390,9 +397,8 @@ func (s *Store) LockCourseCandidates(ctx context.Context, courseIDs []uuid.UUID)
 
 	courses := make([]AssignedCourse, 0, len(rows))
 	for _, row := range rows {
-		courses = append(courses, assignedCourse(
-			row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt,
-		))
+		course := assignedCourse(row.ID, row.Code, row.Title, row.Description, row.Status, row.CreatedAt, row.UpdatedAt)
+		courses = append(courses, course)
 	}
 	return courses, nil
 }
@@ -456,19 +462,25 @@ func (s *Store) AddCourses(ctx context.Context, experimentID uuid.UUID, courseID
 
 	assignments := make([]CourseAssignment, 0, len(rows))
 	for _, row := range rows {
-		assignments = append(assignments, courseAssignment(
+		assignment := courseAssignment(
 			row.ID, row.Code, row.Title, row.Description, row.Status,
 			row.CreatedAt, row.UpdatedAt, row.LinkedAt,
-		))
+		)
+		assignment.Course.Revision, assignment.Course.Presentation = row.Revision, row.Presentation
+		assignment.Course.Preset = storedPreset(row.PresetSelection, textPtr(row.PresetID))
+		assignments = append(assignments, assignment)
 	}
 	return assignments, nil
 }
 
 func (s *Store) RemoveCourse(ctx context.Context, experimentID, courseID uuid.UUID) error {
-	_, err := s.queries.RemoveExperimentCourse(ctx, RemoveExperimentCourseParams{
+	n, err := s.queries.RemoveExperimentCourse(ctx, RemoveExperimentCourseParams{
 		ExperimentID: experimentID,
 		CourseID:     courseID,
 	})
+	if err == nil && n == 0 {
+		return pgx.ErrNoRows
+	}
 	return err
 }
 
@@ -492,6 +504,11 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 }
 
 func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status Status) (Record, error) {
+	if status == StatusActive {
+		if err := s.queries.FreezeAssignedCourses(ctx, id); err != nil {
+			return Record{}, err
+		}
+	}
 	row, err := s.queries.UpdateExperimentStatus(ctx, UpdateExperimentStatusParams{
 		ID:     id,
 		Status: ExperimentStatus(status),
@@ -531,6 +548,7 @@ func recordFromRow(row Experiment) (Record, error) {
 		Name:             row.Name,
 		Description:      textPtr(row.Description),
 		Configuration:    configuration,
+		CoursesFrozen:    row.ActivationHistoryState != "NEVER_ACTIVATED",
 		Status:           Status(row.Status),
 		ScheduledStartAt: row.ScheduledStartAt.Time,
 		ScheduledEndAt:   row.ScheduledEndAt.Time,
@@ -650,4 +668,20 @@ func courseAssignment(
 		Course:   assignedCourse(id, code, title, description, status, createdAt, updatedAt),
 		LinkedAt: linkedAt.Time,
 	}
+}
+
+type ReplacementJournal interface {
+	ReplacementReplay(context.Context, ReplacementReplayParams) (ReplacementReplayRow, error)
+	SaveReplacement(context.Context, SaveReplacementParams) error
+	TryReplacementLock(context.Context, string) (bool, error)
+}
+
+func (s *Store) ReplacementReplay(ctx context.Context, p ReplacementReplayParams) (ReplacementReplayRow, error) {
+	return s.queries.ReplacementReplay(ctx, p)
+}
+func (s *Store) SaveReplacement(ctx context.Context, p SaveReplacementParams) error {
+	return s.queries.SaveReplacement(ctx, p)
+}
+func (s *Store) TryReplacementLock(ctx context.Context, scope string) (bool, error) {
+	return s.queries.TryReplacementLock(ctx, scope)
 }

@@ -3,6 +3,7 @@ package materials
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -15,10 +16,10 @@ type copyRequest struct {
 }
 
 func (r copyRequest) validate() error {
-	if l := utf8.RuneCountInString(r.Code); l < 1 || l > 100 {
+	if l := utf8.RuneCountInString(r.Code); strings.TrimSpace(r.Code) == "" || l > 100 {
 		return fmt.Errorf("%w: code length out of range", ErrInvalidInput)
 	}
-	if l := utf8.RuneCountInString(r.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(r.Title); strings.TrimSpace(r.Title) == "" || l > 200 {
 		return fmt.Errorf("%w: title length out of range", ErrInvalidInput)
 	}
 	return nil

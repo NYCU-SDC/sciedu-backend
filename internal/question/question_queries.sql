@@ -23,3 +23,12 @@ RETURNING id, content, type, created_at, updated_at;
 -- name: DeleteQuestion :exec
 DELETE FROM questions
 WHERE id = $1;
+
+-- name: QuestionHasSubmissions :one
+SELECT EXISTS (SELECT 1 FROM answers WHERE question_id = $1);
+
+-- name: QuestionHasPageBlocks :one
+SELECT EXISTS (SELECT 1 FROM page_blocks WHERE question_id = sqlc.arg(question_id)::uuid);
+
+-- name: QuestionHasCorrectAnswer :one
+SELECT EXISTS (SELECT 1 FROM correct_answers WHERE question_id = $1);

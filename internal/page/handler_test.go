@@ -34,12 +34,13 @@ type fakePageService struct {
 	callCount  int
 }
 
-func (f *fakePageService) ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, error) {
+func (f *fakePageService) ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, int64, error) {
 	f.callCount++
 	if f.listByCourseFn != nil {
-		return f.listByCourseFn(ctx, actorID, courseID)
+		pages, err := f.listByCourseFn(ctx, actorID, courseID)
+		return pages, 0, err
 	}
-	return nil, nil
+	return nil, 0, nil
 }
 
 func (f *fakePageService) GetForActor(ctx context.Context, actorID, id uuid.UUID) (Detail, error) {

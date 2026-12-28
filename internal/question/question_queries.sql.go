@@ -96,6 +96,39 @@ func (q *Queries) ListQuestion(ctx context.Context) ([]Question, error) {
 	return items, nil
 }
 
+const questionHasCorrectAnswer = `-- name: QuestionHasCorrectAnswer :one
+SELECT EXISTS (SELECT 1 FROM correct_answers WHERE question_id = $1)
+`
+
+func (q *Queries) QuestionHasCorrectAnswer(ctx context.Context, questionID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, questionHasCorrectAnswer, questionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const questionHasPageBlocks = `-- name: QuestionHasPageBlocks :one
+SELECT EXISTS (SELECT 1 FROM page_blocks WHERE question_id = $1::uuid)
+`
+
+func (q *Queries) QuestionHasPageBlocks(ctx context.Context, questionID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, questionHasPageBlocks, questionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const questionHasSubmissions = `-- name: QuestionHasSubmissions :one
+SELECT EXISTS (SELECT 1 FROM answers WHERE question_id = $1)
+`
+
+func (q *Queries) QuestionHasSubmissions(ctx context.Context, questionID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, questionHasSubmissions, questionID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const updateQuestion = `-- name: UpdateQuestion :one
 UPDATE questions
 SET type = $2,

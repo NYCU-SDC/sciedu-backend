@@ -43,7 +43,7 @@ func (q *Queries) CountAnswersByQuestionAndExperiment(ctx context.Context, arg C
 const createAnswer = `-- name: CreateAnswer :one
 INSERT INTO answers (question_id, user_id, experiment_id, selected_option_id, text_answer)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, question_id, user_id, experiment_id, selected_option_id, text_answer, created_at, updated_at
+RETURNING id, question_id, user_id, selected_option_id, text_answer, created_at, updated_at, experiment_id
 `
 
 type CreateAnswerParams struct {
@@ -67,11 +67,11 @@ func (q *Queries) CreateAnswer(ctx context.Context, arg CreateAnswerParams) (Ans
 		&i.ID,
 		&i.QuestionID,
 		&i.UserID,
-		&i.ExperimentID,
 		&i.SelectedOptionID,
 		&i.TextAnswer,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ExperimentID,
 	)
 	return i, err
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,9 +21,41 @@ import (
 	"go.uber.org/zap"
 
 	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/resourcecreate"
 )
 
+type testQuestionReader struct{ service *QuestionService }
+
+func (r testQuestionReader) readProjections(ctx context.Context, id pgtype.UUID) ([]questionResponse, error) {
+	if id.Valid {
+		row, err := r.service.Get(ctx, uuid.UUID(id.Bytes))
+		if err != nil {
+			return nil, err
+		}
+		resp, err := r.service.buildQuestionResponse(ctx, row)
+		return []questionResponse{resp}, err
+	}
+	rows, err := r.service.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]questionResponse, 0, len(rows))
+	for _, row := range rows {
+		resp, err := r.service.buildQuestionResponse(ctx, row)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, resp)
+	}
+	return items, nil
+}
+
 type fakeQuerier struct {
+	afterQuestionTx         func() error
+	lockQuestionFn          func(context.Context, uuid.UUID) (uuid.UUID, error)
+	hasSubmissions          bool
+	hasPageBlocks           bool
+	hasCorrectAnswer        bool
 	scopeFn                 func(context.Context, IsAnswerManagementScopeReachableParams) (bool, error)
 	listQuestionFn          func(ctx context.Context) ([]Question, error)
 	getQuestionFn           func(ctx context.Context, id uuid.UUID) (Question, error)
@@ -46,6 +80,37 @@ type fakeQuerier struct {
 	deleteOptionCalls        []uuid.UUID
 	createAnswerCalls        []CreateAnswerParams
 	upsertCorrectAnswerCalls []UpsertCorrectAnswerParams
+}
+
+func (f *fakeQuerier) LockAnswerQuestion(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	if f.lockQuestionFn != nil {
+		return f.lockQuestionFn(ctx, id)
+	}
+	_, err := f.GetQuestion(ctx, id)
+	return id, err
+}
+
+func (f *fakeQuerier) QuestionHasSubmissions(context.Context, uuid.UUID) (bool, error) {
+	return f.hasSubmissions, nil
+}
+
+func (f *fakeQuerier) QuestionHasPageBlocks(context.Context, uuid.UUID) (bool, error) {
+	return f.hasPageBlocks, nil
+}
+
+func (f *fakeQuerier) LockQuestionCourses(context.Context, uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
+}
+
+func (f *fakeQuerier) ReviseQuestionCourses(context.Context, uuid.UUID, []uuid.UUID) error {
+	if f.hasPageBlocks {
+		return errQuestionUpdateReferenced
+	}
+	return nil
+}
+
+func (f *fakeQuerier) QuestionHasCorrectAnswer(context.Context, uuid.UUID) (bool, error) {
+	return f.hasCorrectAnswer, nil
 }
 
 func (f *fakeQuerier) ListQuestion(ctx context.Context) ([]Question, error) {
@@ -181,7 +246,59 @@ func (f *fakeQuerier) UpsertCorrectAnswer(ctx context.Context, arg UpsertCorrect
 }
 
 func (f *fakeQuerier) WithinTx(_ context.Context, fn func(QuestionQuerier, OptionQuerier) error) error {
-	return fn(f, f)
+	if err := fn(f, f); err != nil {
+		return err
+	}
+	if f.afterQuestionTx != nil {
+		return f.afterQuestionTx()
+	}
+	return nil
+}
+
+func TestUpdateQuestionRespondsWithTransactionProjection(t *testing.T) {
+	for _, failCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("commitFails=%t", failCommit), func(t *testing.T) {
+			id, optionID := uuid.New(), uuid.New()
+			committing := false
+			queries := &fakeQuerier{
+				getQuestionFn: choiceQuestion(id),
+				updateQuestionFn: func(context.Context, UpdateQuestionParams) (Question, error) {
+					return Question{ID: id, Type: "CHOICE", Content: "updated"}, nil
+				},
+				afterQuestionTx: func() error {
+					committing = true
+					if failCommit {
+						return errors.New("commit failed")
+					}
+					return nil
+				},
+			}
+			queries.listOptionsByQuestionFn = func(context.Context, uuid.UUID) ([]Option, error) {
+				if committing {
+					t.Fatal("response options read after the mutation transaction")
+				}
+				if len(queries.createOptionCalls) == 0 {
+					return nil, nil
+				}
+				return []Option{{ID: optionID, Label: "A", Content: "snapshot"}}, nil
+			}
+			req := httptest.NewRequest(http.MethodPut, "/api/questions/"+id.String(),
+				strings.NewReader(`{"type":"CHOICE","content":"updated","options":[{"label":"A","content":"snapshot"}]}`))
+			req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
+			rec := httptest.NewRecorder()
+			newTestMux(queries).ServeHTTP(rec, req)
+			if failCommit {
+				if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), optionID.String()) {
+					t.Fatalf("returned an uncommitted projection: %d %s", rec.Code, rec.Body.String())
+				}
+				return
+			}
+			want := fmt.Sprintf(`{"id":%q,"type":"CHOICE","content":"updated","options":[{"id":%q,"label":"A","content":"snapshot"}]}`, id.String(), optionID.String())
+			if rec.Code != http.StatusOK || rec.Body.String() != want {
+				t.Fatalf("unexpected public choice response: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
 }
 
 func newTestMux(q *fakeQuerier) *http.ServeMux {
@@ -191,6 +308,18 @@ func newTestMux(q *fakeQuerier) *http.ServeMux {
 	answerService := NewAnswerService(q, questionService, logger)
 	correctAnswerService := NewCorrectAnswerService(q, questionService, logger)
 	handler := NewHandler(questionService, answerService, correctAnswerService, logger)
+	handler.reads = testQuestionReader{questionService}
+	handler.createQuestion = func(ctx context.Context, _ resourcecreate.Scope, req QuestionRequest, options []QuestionOptionRequest) (resourcecreate.Response, error) {
+		created, err := questionService.CreateWithOptions(ctx, req, options)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		response, err := questionService.buildQuestionResponse(ctx, created)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		return resourcecreate.Created(response)
+	}
 	handler.WithSubmission(NewAnswerSubmissionOrchestrator(answerService,
 		&fakeSubmissionContextResolver{resolveFn: func(context.Context, uuid.UUID, uuid.UUID) (SubmissionContext, error) {
 			return SubmissionContext{ExperimentID: uuid.MustParse("00000000-0000-0000-0000-000000000001"), GradingMode: SubmissionGradingModeAutomatic}, nil
@@ -200,7 +329,7 @@ func newTestMux(q *fakeQuerier) *http.ServeMux {
 		}}))
 
 	mux := http.NewServeMux()
-	handler.RegisterRoutes(mux, nil, nil)
+	handler.RegisterRoutes(mux, nil, auth.NewAuthorizer(fakeRoleQuerier{roles: []auth.Role{auth.ADMIN}}, nil))
 	return mux
 }
 
@@ -445,6 +574,8 @@ func TestHandlerCreate_TableDriven(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/api/questions", strings.NewReader(tt.body))
+			req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
+			req.Header.Set("Idempotency-Key", uuid.NewString())
 			req.Header.Set("Content-Type", "application/json")
 
 			newTestMux(tt.querier).ServeHTTP(rec, req)
@@ -601,6 +732,7 @@ func TestHandlerUpdate_TableDriven(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPut, tt.path, strings.NewReader(tt.body))
+			req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
 			req.Header.Set("Content-Type", "application/json")
 
 			newTestMux(tt.querier).ServeHTTP(rec, req)
@@ -673,11 +805,51 @@ func TestHandlerDelete_TableDriven(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodDelete, tt.path, nil)
+			req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
 
 			newTestMux(tt.querier).ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
 				t.Fatalf("status mismatch: want %d got %d, body=%s", tt.wantStatus, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestQuestionMutationPreservesResearchData(t *testing.T) {
+	for _, tt := range []struct {
+		name                                   string
+		method                                 string
+		submissions, references, correctAnswer bool
+	}{
+		{"delete with submissions", http.MethodDelete, true, false, false},
+		{"delete with PageBlock reference", http.MethodDelete, false, true, false},
+		{"update with submissions", http.MethodPut, true, false, false},
+		{"update with PageBlock reference", http.MethodPut, false, true, false},
+		{"update that would replace a correct option", http.MethodPut, false, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			id := uuid.New()
+			q := &fakeQuerier{
+				getQuestionFn:    choiceQuestion(id),
+				hasSubmissions:   tt.submissions,
+				hasPageBlocks:    tt.references,
+				hasCorrectAnswer: tt.correctAnswer,
+				deleteQuestionFn: func(context.Context, uuid.UUID) error {
+					t.Fatal("protected question reached delete")
+					return nil
+				},
+			}
+			req := httptest.NewRequest(tt.method, "/api/questions/"+id.String(), strings.NewReader(`{"type":"TEXT","content":"replacement"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(auth.ContextWithUserID(req.Context(), uuid.New()))
+			rec := httptest.NewRecorder()
+			newTestMux(q).ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict || rec.Header().Get("Content-Type") != "application/problem+json" {
+				t.Fatalf("expected 409 problem response, got %d %s", rec.Code, rec.Body.String())
+			}
+			if len(q.updateQuestionCalls)+len(q.deleteOptionCalls)+len(q.createOptionCalls) != 0 {
+				t.Fatal("protected question or options were changed")
 			}
 		})
 	}
@@ -1107,6 +1279,123 @@ type fakeRoleQuerier struct {
 	roles []auth.Role
 }
 
+func TestQuestionManagementRouteRoles(t *testing.T) {
+	for _, tt := range []struct {
+		role auth.Role
+		want int
+	}{
+		{auth.STUDENT, http.StatusForbidden},
+		{auth.ADMIN, http.StatusBadRequest},
+		{auth.EXPERIMENTER, http.StatusBadRequest},
+	} {
+		t.Run(string(tt.role), func(t *testing.T) {
+			q := &fakeQuerier{}
+			mux := newAuthorizedMux(q, uuid.New(), []auth.Role{tt.role})
+			for _, route := range []struct{ method, path string }{
+				{http.MethodPost, "/api/questions"},
+				{http.MethodPut, "/api/questions/invalid-id"},
+				{http.MethodDelete, "/api/questions/invalid-id"},
+			} {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(route.method, route.path, strings.NewReader("{}"))
+				req.Header.Set("Content-Type", "application/json")
+				mux.ServeHTTP(rec, req)
+				if rec.Code != tt.want {
+					t.Errorf("%s %s returned %d, want %d", route.method, route.path, rec.Code, tt.want)
+				}
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/questions", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("question list returned %d, want 200", rec.Code)
+			}
+		})
+	}
+}
+
+func TestQuestionCreationRequiresAuthorizationAndKey(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		role auth.Role
+		key  string
+		want int
+	}{
+		{"student before key validation", auth.STUDENT, "", http.StatusForbidden},
+		{"student with valid key", auth.STUDENT, uuid.NewString(), http.StatusForbidden},
+		{"missing key", auth.ADMIN, "", http.StatusBadRequest},
+		{"malformed key", auth.EXPERIMENTER, "bad", http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := newAuthorizedMux(&fakeQuerier{}, uuid.New(), []auth.Role{tt.role})
+			req := httptest.NewRequest(http.MethodPost, "/api/questions", strings.NewReader(`{"type":"TEXT","content":"question"}`))
+			if tt.key != "" {
+				req.Header.Set("Idempotency-Key", tt.key)
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tt.want || rec.Header().Get("Content-Type") != "application/problem+json" {
+				t.Fatalf("got %d %s, want %d problem response", rec.Code, rec.Body.String(), tt.want)
+			}
+		})
+	}
+}
+
+type questionStreamingReader struct{}
+
+func (questionStreamingReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestQuestionJSONBodyLimits(t *testing.T) {
+	for _, tt := range []struct{ method, path string }{
+		{http.MethodPost, "/api/questions"},
+		{http.MethodPut, "/api/questions/" + uuid.NewString()},
+	} {
+		t.Run(tt.method, func(t *testing.T) {
+			mux := newAuthorizedMux(&fakeQuerier{
+				createQuestionFn: func(context.Context, CreateQuestionParams) (Question, error) {
+					t.Fatal("oversized request reached question creation")
+					return Question{}, nil
+				},
+				updateQuestionFn: func(context.Context, UpdateQuestionParams) (Question, error) {
+					t.Fatal("oversized request reached question update")
+					return Question{}, nil
+				},
+			}, uuid.New(), []auth.Role{auth.ADMIN})
+			req := httptest.NewRequest(tt.method, tt.path, io.LimitReader(questionStreamingReader{}, maxQuestionJSONBytes+1024))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", uuid.NewString())
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			require.EqualValues(t, -1, req.ContentLength)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "request body too large")
+		})
+	}
+}
+
+func TestQuestionProtectionProblemType(t *testing.T) {
+	h := NewHandler(nil, nil, nil, nil)
+	for _, tt := range []struct {
+		err  error
+		kind string
+	}{
+		{errQuestionProtectedCourse, "urn:sciedu:problem:COURSE_NOT_EDITABLE"},
+		{errQuestionUpdateReferenced, "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED"},
+		{errQuestionReferenced, "urn:sciedu:problem:EDITOR_DOCUMENT_REQUIRED"},
+		{errQuestionHasSubmissions, "urn:sciedu:problem:COURSE_NOT_EDITABLE"},
+		{errQuestionUpdateCorrectAnswer, "urn:sciedu:problem:COURSE_NOT_EDITABLE"},
+	} {
+		rec := httptest.NewRecorder()
+		h.problemWriter.WriteError(t.Context(), rec, tt.err, h.logger)
+		require.Equal(t, http.StatusConflict, rec.Code)
+		var body struct{ Type string }
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, tt.kind, body.Type)
+	}
+}
+
 func (f fakeRoleQuerier) ActiveUserRoles(ctx context.Context, userID uuid.UUID) ([]auth.Role, error) {
 	return f.roles, nil
 }
@@ -1118,6 +1407,7 @@ func newAuthorizedMux(q *fakeQuerier, actorID uuid.UUID, roles []auth.Role) *htt
 	answerService := NewAnswerService(q, questionService, logger)
 	correctAnswerService := NewCorrectAnswerService(q, questionService, logger)
 	handler := NewHandler(questionService, answerService, correctAnswerService, logger)
+	handler.reads = testQuestionReader{questionService}
 	handler.WithSubmission(NewAnswerSubmissionOrchestrator(answerService,
 		&fakeSubmissionContextResolver{resolveFn: func(context.Context, uuid.UUID, uuid.UUID) (SubmissionContext, error) {
 			return SubmissionContext{ExperimentID: uuid.MustParse("00000000-0000-0000-0000-000000000001"), GradingMode: SubmissionGradingModeAutomatic}, nil

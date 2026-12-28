@@ -1,10 +1,10 @@
 -- name: CreateCourse :one
 INSERT INTO courses (code, title, description)
 VALUES ($1, $2, $3)
-RETURNING id, code, title, description, status, created_at, updated_at;
+RETURNING id, code, title, description, status, created_at, updated_at, revision, presentation, preset_selection, preset_id, usage_state;
 
 -- name: ListCourses :many
-SELECT id, code, title, description, status, created_at, updated_at
+SELECT id, code, title, description, status, created_at, updated_at, revision, presentation, preset_selection, preset_id, usage_state
 FROM courses
 WHERE (
         sqlc.narg('status')::text IS NULL
@@ -32,7 +32,7 @@ WHERE (
     );
 
 -- name: GetCourseByID :one
-SELECT id, code, title, description, status, created_at, updated_at
+SELECT id, code, title, description, status, created_at, updated_at, revision, presentation, preset_selection, preset_id, usage_state
 FROM courses
 WHERE id = $1;
 
@@ -43,7 +43,7 @@ SELECT c.id,
        c.description,
        c.status,
        c.created_at,
-       c.updated_at,
+       c.updated_at, c.revision, c.presentation,
        EXISTS (
            SELECT 1
            FROM experiment_participants ep
@@ -64,21 +64,16 @@ UPDATE courses
 SET code = sqlc.arg('code'),
     title = sqlc.arg('title'),
     description = sqlc.narg('description'),
-    updated_at = now()
+    revision = revision + 1, updated_at = now()
 WHERE id = sqlc.arg('id')
-RETURNING id, code, title, description, status, created_at, updated_at;
+RETURNING id, code, title, description, status, created_at, updated_at, revision, presentation, preset_selection, preset_id, usage_state;
 
 -- name: UpdateCourseStatus :one
 UPDATE courses
 SET status = sqlc.arg('status'),
-    updated_at = now()
+    revision = revision + 1, updated_at = now()
 WHERE id = sqlc.arg('id')
-RETURNING id, code, title, description, status, created_at, updated_at;
+RETURNING id, code, title, description, status, created_at, updated_at, revision, presentation, preset_selection, preset_id, usage_state;
 
--- name: CourseHasPresentation :one
--- True when the course is a native v2 document (metadata edits go through the editor).
-SELECT (presentation IS NOT NULL)::boolean AS has_presentation FROM courses WHERE id = $1;
-
--- name: BumpCourseRevision :exec
--- Advances a course's revision so v2 readers observe a legacy metadata change.
-UPDATE courses SET revision = revision + 1, updated_at = now() WHERE id = $1;
+-- name: LockCourse :one
+SELECT (presentation IS NOT NULL)::boolean AS native, usage_state, revision FROM courses WHERE id=$1 FOR UPDATE;

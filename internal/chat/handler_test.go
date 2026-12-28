@@ -33,7 +33,7 @@ func TestCreateMessagePassesPresetUnchanged(t *testing.T) {
 			store := &fakeHandlerStore{}
 			handler := NewHandler(store, zap.NewNop())
 			mux := http.NewServeMux()
-			handler.RegisterRoutes(mux, nil)
+			handler.RegisterRoutes(mux, nil, nil)
 			protected := auth.NewMiddleware(fakeAccessTokenVerifier{userID: userID}, zap.NewNop()).HandlerFunc(mux.ServeHTTP)
 
 			req := httptest.NewRequest(http.MethodPost, "/api/chat/"+chatID.String(), strings.NewReader(tt.body))
@@ -64,6 +64,7 @@ func TestWriteSSEDataWritesTypedAgentEvent(t *testing.T) {
 }
 
 type fakeHandlerStore struct {
+	Store
 	preset string
 }
 
@@ -102,4 +103,27 @@ type fakeAccessTokenVerifier struct {
 
 func (f fakeAccessTokenVerifier) VerifyAccessToken(string) (auth.AccessTokenClaims, error) {
 	return auth.AccessTokenClaims{UserID: f.userID, ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+func TestCreateChatRequestCompatibility(t *testing.T) {
+	h := NewHandler(&fakeHandlerStore{}, zap.NewNop())
+	for _, tt := range []struct {
+		name, body string
+		want       int
+	}{
+		{"empty", "", 201}, {"general", "{}", 201}, {"null", "null", 400}, {"null scope", `{"courseContext":null}`, 400}, {"incomplete scope", `{"courseContext":{}}`, 400}, {"extra property", `{"preset":"wrong"}`, 400}, {"two documents", "{} {}", 400},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/api/chat", strings.NewReader(tt.body))
+			req = req.WithContext(auth.ContextWithUserID(t.Context(), uuid.New()))
+			w := httptest.NewRecorder()
+			h.CreateChat(w, req)
+			require.Equal(t, tt.want, w.Code)
+			if tt.want == 201 {
+				require.JSONEq(t, `{"chatId":"00000000-0000-0000-0000-000000000000"}`, w.Body.String())
+			} else {
+				require.Equal(t, "application/problem+json", w.Header().Get("Content-Type"))
+			}
+		})
+	}
 }

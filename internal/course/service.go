@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	"sciedu-backend/internal/auth"
+	"sciedu-backend/internal/materials"
+	"sciedu-backend/internal/resourcecreate"
 
 	databaseutil "github.com/NYCU-SDC/summer/pkg/database"
 	handlerutil "github.com/NYCU-SDC/summer/pkg/handler"
@@ -29,7 +31,7 @@ type Repository interface {
 	Count(ctx context.Context, filter ListFilter) (int64, error)
 	ByID(ctx context.Context, id uuid.UUID) (Record, error)
 	Update(ctx context.Context, params UpdateParams) (Record, error)
-	UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error)
+	UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error)
 }
 
 type StudentCourseDecision struct {
@@ -184,7 +186,7 @@ func (s *Service) Update(ctx context.Context, params UpdateParams) (Record, erro
 
 	record, err := s.repo.Update(ctx, params)
 	if err != nil {
-		if errors.Is(err, ErrEditorDocumentRequired) {
+		if errors.Is(err, ErrEditorDocumentRequired) || errors.Is(err, materials.ErrCourseNotEditable) {
 			return Record{}, err
 		}
 		return Record{}, databaseutil.WrapDBErrorWithKeyValue(err, "courses", "id", params.ID.String(), s.logger, "update course")
@@ -192,12 +194,21 @@ func (s *Service) Update(ctx context.Context, params UpdateParams) (Record, erro
 	return record, nil
 }
 
-func (s *Service) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
+func (s *Service) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error) {
 	if !validCourseStatus(status) {
 		return Record{}, fmt.Errorf("%w: unknown course status", errInvalidCoursePayload)
 	}
 
-	record, err := s.repo.UpdateStatus(ctx, id, status)
+	if expectedRevision != nil && *expectedRevision < 1 {
+		return Record{}, fmt.Errorf("%w: invalid expectedRevision", errInvalidCoursePayload)
+	}
+	record, err := s.repo.UpdateStatus(ctx, id, status, expectedRevision)
+	if errors.Is(err, materials.ErrRevisionConflict) {
+		return Record{}, err
+	}
+	if errors.Is(err, ErrEditorDocumentRequired) {
+		return Record{}, err
+	}
 	if err != nil {
 		return Record{}, databaseutil.WrapDBErrorWithKeyValue(err, "courses", "id", id.String(), s.logger, "update course status")
 	}
@@ -233,4 +244,15 @@ func hasCourseRole(roles []auth.Role, want auth.Role) bool {
 		}
 	}
 	return false
+}
+
+func (s *Service) createIdempotent(ctx context.Context, runner *resourcecreate.Runner, scope resourcecreate.Scope, params CreateParams) (resourcecreate.Response, error) {
+	return runner.Run(ctx, scope, params, func(tx pgx.Tx) (resourcecreate.Response, error) {
+		svc := NewService(&Store{queries: New(tx)}, nil, nil, s.logger)
+		record, err := svc.Create(ctx, params)
+		if err != nil {
+			return resourcecreate.Response{}, err
+		}
+		return resourcecreate.Created(responseFor(record, nil))
+	})
 }

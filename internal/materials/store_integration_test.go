@@ -141,6 +141,13 @@ func TestStoreClaimIdempotencyKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, claimed, "duplicate claim should not own the key")
 	assert.Equal(t, first.ID, again.ID)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, store.ReleaseIdempotencyKey(canceled, first.ID))
+	retry, claimed, err := store.ClaimIdempotencyKey(t.Context(), params)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NotEqual(t, first.ID, retry.ID)
 }
 
 func TestStoreCompleteIdempotencyRecordStoresResponse(t *testing.T) {
@@ -164,7 +171,10 @@ func TestStoreCompleteIdempotencyRecordStoresResponse(t *testing.T) {
 	body := []byte(`{"id":"new-course"}`)
 	require.NoError(t, store.CompleteIdempotencyRecord(t.Context(), record.ID, 201, body))
 
-	stored, _, err := store.ClaimIdempotencyKey(t.Context(), params)
+	// A lost commit acknowledgement may trigger cleanup after success.
+	require.NoError(t, store.ReleaseIdempotencyKey(t.Context(), record.ID))
+	stored, claimed, err := store.ClaimIdempotencyKey(t.Context(), params)
+	require.False(t, claimed)
 	require.NoError(t, err)
 	assert.Equal(t, "COMPLETED", stored.Status)
 	assert.True(t, stored.ResponseStatus.Valid)

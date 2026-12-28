@@ -3,6 +3,8 @@ package materials
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -62,6 +64,21 @@ type pageInput struct {
 	Presentation json.RawMessage `json:"presentation"`
 }
 
+// Required is a mandatory boolean, including false for text and media.
+func (b *blockInput) UnmarshalJSON(raw []byte) error {
+	type fields blockInput
+	var wire struct {
+		*fields
+		Required *bool `json:"required"`
+	}
+	wire.fields = (*fields)(b)
+	if !strictJSON(raw, &wire) || wire.Required == nil {
+		return ErrInvalidInput
+	}
+	b.Required = *wire.Required
+	return nil
+}
+
 type blockInput struct {
 	ID         uuid.UUID `json:"id"`
 	ResourceID uuid.UUID `json:"resourceId"`
@@ -70,7 +87,40 @@ type blockInput struct {
 }
 
 // Structural view for template validation; the node tree is stored as opaque JSONB.
+type questionInput struct {
+	Kind    string   `json:"kind"`
+	Options []string `json:"options"`
+}
+
+func (in questionInput) questionType() (string, error) {
+	switch in.Kind {
+	case "text", "choice":
+		if in.Options != nil {
+			return "", fmt.Errorf("%w: only text-choice accepts input options", ErrInvalidInputType)
+		}
+		if in.Kind == "choice" {
+			return "CHOICE", nil
+		}
+		return "TEXT", nil
+	case "text-choice":
+		if len(in.Options) < 2 || len(in.Options) > 10 {
+			return "", fmt.Errorf("%w: text-choice requires two to ten options", ErrInvalidInputType)
+		}
+		seen := make(map[string]bool, len(in.Options))
+		for _, option := range in.Options {
+			if option == "" || utf8.RuneCountInString(option) > 100 || seen[option] {
+				return "", fmt.Errorf("%w: invalid or duplicate text-choice option", ErrInvalidInputType)
+			}
+			seen[option] = true
+		}
+		return "TEXT", nil
+	default:
+		return "", fmt.Errorf("%w: missing or unknown question input", ErrInvalidInputType)
+	}
+}
+
 type pageNodeLite struct {
+	Input        questionInput   `json:"input"`
 	ID           uuid.UUID       `json:"id"`
 	Kind         string          `json:"kind"`
 	Display      string          `json:"display"`
@@ -106,7 +156,7 @@ type normalizedDoc struct {
 	pages           []normalizedPage
 	textResourceIDs []uuid.UUID
 	mediaResource   []uuid.UUID
-	questionIDs     []uuid.UUID
+	questionTypes   map[uuid.UUID]string
 }
 
 type normalizedPage struct {
@@ -134,10 +184,10 @@ func validateAndNormalize(doc documentInput, header Course) (normalizedDoc, erro
 	if doc.SchemaVersion != 2 {
 		return out, fmt.Errorf("%w: schemaVersion must be 2", ErrInvalidInput)
 	}
-	if l := utf8.RuneCountInString(doc.Code); l < 1 || l > 100 {
+	if l := utf8.RuneCountInString(doc.Code); l < 1 || l > 100 || strings.TrimSpace(doc.Code) == "" {
 		return out, fmt.Errorf("%w: code length out of range", ErrInvalidInput)
 	}
-	if l := utf8.RuneCountInString(doc.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(doc.Title); l < 1 || l > 200 || strings.TrimSpace(doc.Title) == "" {
 		return out, fmt.Errorf("%w: title length out of range", ErrInvalidInput)
 	}
 	if doc.Description != nil && utf8.RuneCountInString(*doc.Description) > 4000 {
@@ -215,7 +265,7 @@ func normalizePage(
 	out *normalizedDoc,
 ) (normalizedPage, error) {
 	var np normalizedPage
-	if l := utf8.RuneCountInString(pg.Title); l < 1 || l > 200 {
+	if l := utf8.RuneCountInString(pg.Title); l < 1 || l > 200 || strings.TrimSpace(pg.Title) == "" {
 		return np, fmt.Errorf("%w: page title length out of range", ErrInvalidInput)
 	}
 	if len(pg.Blocks) > maxBlocksPerPage {
@@ -223,6 +273,7 @@ func normalizePage(
 	}
 
 	blocks := make([]normalizedBlock, 0, len(pg.Blocks))
+	questionResource := make(map[uuid.UUID]uuid.UUID)
 	questionBlockOrder := make([]uuid.UUID, 0)
 	resourceBlockIDs := map[uuid.UUID]string{} // block id -> type (TEXT/MEDIA/QUESTION)
 	for j, b := range pg.Blocks {
@@ -232,6 +283,9 @@ func normalizePage(
 		if b.ResourceID == uuid.Nil {
 			return np, fmt.Errorf("%w: block %s missing resourceId", ErrInvalidReference, b.ID)
 		}
+		if b.Required && (b.Type == "TEXT" || b.Type == "MEDIA") {
+			return np, fmt.Errorf("%w: only question blocks can be required", ErrInvalidPresentation)
+		}
 		switch b.Type {
 		case "TEXT":
 			out.textResourceIDs = append(out.textResourceIDs, b.ResourceID)
@@ -240,7 +294,7 @@ func normalizePage(
 			out.mediaResource = append(out.mediaResource, b.ResourceID)
 			resourceBlockIDs[b.ID] = "MEDIA"
 		case "QUESTION":
-			out.questionIDs = append(out.questionIDs, b.ResourceID)
+			questionResource[b.ID] = b.ResourceID
 			resourceBlockIDs[b.ID] = "QUESTION"
 			questionBlockOrder = append(questionBlockOrder, b.ID)
 		default:
@@ -266,10 +320,36 @@ func normalizePage(
 	if len(pres.ContextTextIDs) > maxContextTextIDs {
 		return np, fmt.Errorf("%w: too many contextTextIds on page %s", ErrDocumentTooLarge, pg.ID)
 	}
+	if len(dedupeUUIDs(pres.ContextTextIDs)) != len(pres.ContextTextIDs) {
+		return np, fmt.Errorf("%w: duplicate contextTextIds on page %s", ErrInvalidReference, pg.ID)
+	}
+	for _, b := range pg.Blocks {
+		if b.Type == "TEXT" && slices.Contains(pres.ContextTextIDs, b.ResourceID) {
+			return np, fmt.Errorf("%w: visible text cannot also be context-only on the same page", ErrInvalidReference)
+		}
+	}
 	out.textResourceIDs = append(out.textResourceIDs, pres.ContextTextIDs...)
 
 	if err := validateNodeTemplate(pg, pres, seenID, claim, resourceBlockIDs, questionBlockOrder, pageIndex, questionBlocksByPage); err != nil {
 		return np, err
+	}
+
+	for _, node := range pres.Nodes {
+		if node.Kind != "question" {
+			continue
+		}
+		kind, err := node.Input.questionType()
+		if err != nil {
+			return np, err
+		}
+		id := questionResource[*node.BlockID]
+		if out.questionTypes == nil {
+			out.questionTypes = make(map[uuid.UUID]string)
+		}
+		if prior, ok := out.questionTypes[id]; ok && prior != kind {
+			return np, fmt.Errorf("%w: incompatible inputs for question %s", ErrInvalidInputType, id)
+		}
+		out.questionTypes[id] = kind
 	}
 
 	np = normalizedPage{
@@ -412,7 +492,7 @@ func validateReadingGroup(n pageNodeLite, pageID uuid.UUID, registerBlockNode fu
 				return err
 			}
 		case "simulation":
-			// No block; simulation id whitelist is enforced at publish time.
+			// Simulation nodes have no backing block.
 		default:
 			return fmt.Errorf("%w: reading-group child kind %q not allowed on page %s", ErrInvalidTemplate, c.Kind, pageID)
 		}
@@ -495,4 +575,22 @@ func resolvePreset(p optionalString, header Course) (selection string, presetID 
 	// Only a first/changed selection is verified against the catalog downstream.
 	unchanged := header.PresetSelection == "SELECTED" && header.PresetID.Valid && header.PresetID.String == id
 	return "SELECTED", &id, !unchanged, nil
+}
+
+// A replay must be claimed before business validation. Only extract candidate
+// IDs here. The locked save validates the document and resource access.
+func pendingContentIDs(doc documentInput) []uuid.UUID {
+	var ids []uuid.UUID
+	for _, page := range doc.Pages {
+		for _, b := range page.Blocks {
+			if b.Type == "TEXT" || b.Type == "MEDIA" {
+				ids = append(ids, b.ResourceID)
+			}
+		}
+		var presentation pagePresentationContext
+		if json.Unmarshal(page.Presentation, &presentation) == nil {
+			ids = append(ids, presentation.ContextTextIDs...)
+		}
+	}
+	return dedupeUUIDs(ids)
 }

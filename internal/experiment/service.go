@@ -20,6 +20,7 @@ import (
 )
 
 type MutationRepository interface {
+	ReplacementJournal
 	LockByID(ctx context.Context, id uuid.UUID) (Record, error)
 	LockParticipantUsers(ctx context.Context, experimentID uuid.UUID) ([]uuid.UUID, error)
 	LockParticipantCandidates(ctx context.Context, userIDs []uuid.UUID) ([]Participant, error)
@@ -34,6 +35,7 @@ type MutationRepository interface {
 }
 
 type Repository interface {
+	ReplacementReplay(context.Context, ReplacementReplayParams) (ReplacementReplayRow, error)
 	List(ctx context.Context, params ListParams) ([]Record, error)
 	Count(ctx context.Context, filter ListFilter) (int64, error)
 	Create(ctx context.Context, params CreateParams) (Record, error)
@@ -92,9 +94,10 @@ type CurrentExperiment struct {
 }
 
 type Service struct {
-	repo   Repository
-	roles  auth.RoleQuerier
-	logger *zap.Logger
+	presetIDs func(context.Context) (map[string]bool, error)
+	repo      Repository
+	roles     auth.RoleQuerier
+	logger    *zap.Logger
 }
 
 func NewService(repo Repository, logger *zap.Logger) *Service {
@@ -365,6 +368,7 @@ func (s *Service) ListCoursesForActor(
 		if err != nil {
 			return CourseAssignmentPage{}, databaseutil.WrapDBError(err, s.logger, "count experiment courses")
 		}
+		s.resolveAvailability(ctx, items)
 		return coursePage(items, total, page, pageSize)
 	}
 
@@ -395,7 +399,7 @@ func (s *Service) AddCourses(ctx context.Context, experimentID uuid.UUID, reques
 	sort.Slice(courseIDs, func(i, j int) bool { return courseIDs[i].String() < courseIDs[j].String() })
 	for i := 1; i < len(courseIDs); i++ {
 		if courseIDs[i] == courseIDs[i-1] {
-			return nil, fmt.Errorf("%w: duplicate Course id %s", errExperimentConflict, courseIDs[i])
+			return nil, assignmentError("duplicate course id")
 		}
 	}
 
@@ -405,7 +409,7 @@ func (s *Service) AddCourses(ctx context.Context, experimentID uuid.UUID, reques
 		if err != nil {
 			return databaseutil.WrapDBErrorWithKeyValue(err, "experiments", "id", experimentID.String(), s.logger, "lock experiment for Course assignment")
 		}
-		if err := validateAssignmentAdd(experiment.Status); err != nil {
+		if err := validateCourseMutation(experiment); err != nil {
 			return err
 		}
 
@@ -414,11 +418,11 @@ func (s *Service) AddCourses(ctx context.Context, experimentID uuid.UUID, reques
 			return databaseutil.WrapDBError(err, s.logger, "lock Course candidates")
 		}
 		if len(courses) != len(courseIDs) {
-			return fmt.Errorf("%w: one or more Courses do not exist", errExperimentConflict)
+			return assignmentError("one or more courses do not exist")
 		}
 		for _, course := range courses {
 			if course.Status != CourseStatusDRAFT && course.Status != CourseStatusPUBLISHED {
-				return fmt.Errorf("%w: Course %s is not assignable", errExperimentConflict, course.ID)
+				return assignmentError("course is not assignable")
 			}
 		}
 
@@ -426,7 +430,7 @@ func (s *Service) AddCourses(ctx context.Context, experimentID uuid.UUID, reques
 		if err != nil {
 			wrapped := databaseutil.WrapDBError(err, s.logger, "add experiment Courses")
 			if errors.Is(wrapped, databaseutil.ErrUniqueViolation) || errors.Is(wrapped, databaseutil.ErrForeignKeyViolation) {
-				return fmt.Errorf("%w: one or more Course assignments conflict", errExperimentConflict)
+				return assignmentError("one or more course assignments conflict")
 			}
 			return wrapped
 		}
@@ -438,6 +442,7 @@ func (s *Service) AddCourses(ctx context.Context, experimentID uuid.UUID, reques
 		}
 		return nil, databaseutil.WrapDBError(err, s.logger, "add experiment Courses transaction")
 	}
+	s.resolveAvailability(ctx, assignments)
 	return assignments, nil
 }
 
@@ -447,10 +452,10 @@ func (s *Service) RemoveCourse(ctx context.Context, experimentID, courseID uuid.
 		if err != nil {
 			return databaseutil.WrapDBErrorWithKeyValue(err, "experiments", "id", experimentID.String(), s.logger, "lock experiment for Course removal")
 		}
-		if err := validateAssignmentRemove(experiment.Status); err != nil {
+		if err := validateCourseMutation(experiment); err != nil {
 			return err
 		}
-		if err := repo.RemoveCourse(ctx, experiment.ID, courseID); err != nil {
+		if err := repo.RemoveCourse(ctx, experiment.ID, courseID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return databaseutil.WrapDBError(err, s.logger, "remove experiment Course")
 		}
 		return nil

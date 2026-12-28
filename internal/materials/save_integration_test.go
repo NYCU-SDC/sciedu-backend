@@ -50,8 +50,8 @@ func seedSaveFixture(t *testing.T, pool *pgxpool.Pool) saveFixture {
 		"save-"+suffix, "Save Course").Scan(&f.courseID), "seed course")
 
 	require.NoError(t, pool.QueryRow(ctx,
-		"INSERT INTO contents (type, content) VALUES ('TEXT', $1) RETURNING id",
-		"body text").Scan(&f.textRes), "seed content")
+		"INSERT INTO contents (type, content, creator_id) VALUES ('TEXT', $1, $2) RETURNING id",
+		"body text", f.actorID).Scan(&f.textRes), "seed content")
 	require.NoError(t, pool.QueryRow(ctx,
 		"INSERT INTO questions (content, type) VALUES ($1, 'TEXT') RETURNING id",
 		"a question").Scan(&f.questionID), "seed question")
@@ -92,7 +92,7 @@ func (f saveFixture) body(expectedRevision int64) string {
 	        {"id": %q, "type": "QUESTION", "resourceId": %q, "required": true}
 	      ],
 	      "presentation": {
-	        "version": 2, "contextTextIds": [],
+	        "version": 2, "stage":null, "notice":null, "mentalSet":null, "chatEnabled":false, "chatOverride":null, "contextTextIds": [],
 	        "layout": {"reading":"stacked","questions":"column"},
 	        "nodes": [
 	          {"id": %q, "kind":"reading-group","children":[{"id":%q,"kind":"text","blockId":%q,"format":"markdown"}]},
@@ -192,4 +192,76 @@ func TestServiceSaveDocumentKeyReused(t *testing.T) {
 	// Same key, different body (expectedRevision differs) is a reuse conflict.
 	_, err = service.SaveDocument(t.Context(), f.saveInput(t, f.body(2), key))
 	assert.ErrorIs(t, err, ErrIdempotencyKeyReused)
+}
+
+func TestDocumentIdentityOwnership(t *testing.T) {
+	pool := newMaterialsIntegrationPool(t)
+	svc := NewService(NewStore(pool), nil)
+	f := seedSaveFixture(t, pool)
+	other := seedSaveFixture(t, pool)
+	save := func(f saveFixture, rev int64) error {
+		_, err := svc.SaveDocument(t.Context(), f.saveInput(t, f.body(rev), uuid.New()))
+		return err
+	}
+	require.NoError(t, save(f, 1))
+	stolen := other
+	stolen.textNode = f.textNode
+	require.ErrorIs(t, save(stolen, 1), ErrInvalidInput)
+	require.NoError(t, save(other, 1))
+	moved := f
+	moved.pageID = uuid.New()
+	moved.rgNode, moved.textNode, moved.qNode = uuid.New(), uuid.New(), uuid.New()
+	require.ErrorIs(t, save(moved, 2), ErrInvalidInput)
+	changed := f
+	changed.textNode = uuid.New()
+	require.NoError(t, save(changed, 2))
+	require.ErrorIs(t, save(f, 3), ErrInvalidInput)
+	current, err := svc.ReadDocument(t.Context(), f.courseID)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, current.Revision)
+	require.Contains(t, string(current.Pages[0].Presentation), changed.textNode.String())
+}
+
+func TestConcurrentCrossCourseIdentity(t *testing.T) {
+	pool := newMaterialsIntegrationPool(t)
+	svc := NewService(NewStore(pool), nil)
+	for _, kind := range []string{"page", "block", "node"} {
+		t.Run(kind, func(t *testing.T) {
+			a, b := seedSaveFixture(t, pool), seedSaveFixture(t, pool)
+			switch kind {
+			case "page":
+				b.pageID = a.pageID
+			case "block":
+				b.textBlock = a.textBlock
+			case "node":
+				b.textNode = a.textNode
+			}
+			start := make(chan struct{})
+			results := make(chan error, 2)
+			inputs := []SaveInput{a.saveInput(t, a.body(1), uuid.New()), b.saveInput(t, b.body(1), uuid.New())}
+			for _, input := range inputs {
+				go func() { <-start; _, err := svc.SaveDocument(t.Context(), input); results <- err }()
+			}
+			close(start)
+			first, second := <-results, <-results
+			if first != nil {
+				first, second = second, first
+			}
+			require.NoError(t, first)
+			require.ErrorIs(t, second, ErrInvalidInput)
+			var revisions []int64
+			for _, f := range []saveFixture{a, b} {
+				doc, err := svc.ReadDocument(t.Context(), f.courseID)
+				require.NoError(t, err)
+				revisions = append(revisions, doc.Revision)
+				if doc.Revision == 1 {
+					require.Empty(t, doc.Pages)
+					continue
+				}
+				require.Len(t, doc.Pages, 1)
+				require.Equal(t, f.textRes, doc.Pages[0].Blocks[0].ResourceID)
+			}
+			require.ElementsMatch(t, []int64{1, 2}, revisions)
+		})
+	}
 }

@@ -258,3 +258,7 @@ func notFoundErr(table string, id uuid.UUID) error {
 func isNotFoundError(err error) bool {
 	return errors.Is(err, handlerutil.ErrNotFound)
 }
+
+func (f *fakeQuerier) LegacyCourseEditable(context.Context, uuid.UUID) (bool, error) {
+	return true, nil
+}

@@ -21,7 +21,7 @@ import (
 )
 
 type PageHandlerService interface {
-	ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, error)
+	ListByCourseForActor(ctx context.Context, actorID, courseID uuid.UUID) ([]Page, int64, error)
 	GetForActor(ctx context.Context, actorID, id uuid.UUID) (Detail, error)
 	ListBlocksForActor(ctx context.Context, actorID, pageID uuid.UUID) ([]Block, error)
 	Create(ctx context.Context, courseID uuid.UUID, req PageRequest) (Detail, error)
@@ -66,12 +66,14 @@ type reorderBlocksRequest struct {
 }
 
 type pageResponse struct {
-	ID           uuid.UUID `json:"id"`
-	CourseID     uuid.UUID `json:"courseId"`
-	Title        string    `json:"title"`
-	DisplayOrder int32     `json:"displayOrder"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	Revision     int64           `json:"revision,omitempty"`
+	Presentation json.RawMessage `json:"presentation,omitempty"`
+	ID           uuid.UUID       `json:"id"`
+	CourseID     uuid.UUID       `json:"courseId"`
+	Title        string          `json:"title"`
+	DisplayOrder int32           `json:"displayOrder"`
+	CreatedAt    time.Time       `json:"createdAt"`
+	UpdatedAt    time.Time       `json:"updatedAt"`
 }
 
 type pageDetailResponse struct {
@@ -105,6 +107,8 @@ func NewHandler(pageService PageHandlerService, blockService BlockHandlerService
 			switch {
 			case errors.Is(err, errInvalidPagePayload), errors.Is(err, errInvalidBlockPayload):
 				return problemutil.NewValidateProblem(err.Error())
+			case errors.Is(err, errCourseNotEditable):
+				return problemutil.Problem{Title: "Course Not Editable", Status: http.StatusConflict, Type: "urn:sciedu:problem:COURSE_NOT_EDITABLE", Detail: err.Error()}
 			case errors.Is(err, errEditorDocumentRequired):
 				return problemutil.Problem{
 					Title:  "Editor Document Required",
@@ -183,13 +187,17 @@ func (h *Handler) ListPages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pages, err := h.pageService.ListByCourseForActor(ctx, actorID, courseID)
+	pages, revision, err := h.pageService.ListByCourseForActor(ctx, actorID, courseID)
 	if err != nil {
 		h.problemWriter.WriteError(ctx, w, err, logger)
 		return
 	}
 
-	handlerutil.WriteJSONResponse(w, http.StatusOK, buildPageResponses(pages))
+	items := buildPageResponses(pages)
+	for i := range items {
+		items[i].Revision = revision
+	}
+	handlerutil.WriteJSONResponse(w, http.StatusOK, items)
 }
 
 func (h *Handler) CreatePage(w http.ResponseWriter, r *http.Request) {
@@ -461,7 +469,7 @@ func (h *Handler) parseBlockRequest(ctx context.Context, r *http.Request) (Block
 }
 
 func buildPageResponse(p Page) pageResponse {
-	resp := pageResponse{
+	resp := pageResponse{Presentation: p.Presentation,
 		ID:           p.ID,
 		CourseID:     p.CourseID,
 		Title:        p.Title,
@@ -487,9 +495,10 @@ func buildPageResponses(pages []Page) []pageResponse {
 }
 
 func buildPageDetailResponse(detail Detail) pageDetailResponse {
-	return pageDetailResponse{
-		pageResponse: buildPageResponse(detail.Page),
-		Blocks:       buildBlockResponses(detail.Blocks),
+	resp := buildPageResponse(detail.Page)
+	resp.Revision = detail.Revision
+	return pageDetailResponse{pageResponse: resp,
+		Blocks: buildBlockResponses(detail.Blocks),
 	}
 }
 

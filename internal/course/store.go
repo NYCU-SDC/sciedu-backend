@@ -2,7 +2,10 @@ package course
 
 import (
 	"context"
+	"encoding/json"
 	"time"
+
+	"sciedu-backend/internal/materials"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -11,13 +14,18 @@ import (
 )
 
 type Record struct {
-	ID          uuid.UUID
-	Code        string
-	Title       string
-	Description *string
-	Status      CourseStatus
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	Revision        int64
+	Presentation    json.RawMessage
+	PresetSelection string
+	PresetID        *string
+	UsageState      CourseUsageState
+	ID              uuid.UUID
+	Code            string
+	Title           string
+	Description     *string
+	Status          CourseStatus
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 type CreateParams struct {
@@ -112,7 +120,7 @@ func (s *Store) CourseForStudent(ctx context.Context, studentID, courseID uuid.U
 		return StudentCourseDecision{}, err
 	}
 	return StudentCourseDecision{
-		Course: Record{
+		Course: Record{Revision: row.Revision, Presentation: row.Presentation,
 			ID:          row.ID,
 			Code:        row.Code,
 			Title:       row.Title,
@@ -135,11 +143,14 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 
-	isV2, err := q.CourseHasPresentation(ctx, params.ID)
+	locked, err := q.LockCourse(ctx, params.ID)
 	if err != nil {
 		return Record{}, err
 	}
-	if isV2 {
+	if locked.UsageState != CourseUsageStateNEVERUSED {
+		return Record{}, materials.ErrCourseNotEditable
+	}
+	if locked.Native {
 		return Record{}, ErrEditorDocumentRequired
 	}
 
@@ -152,7 +163,31 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 	if err != nil {
 		return Record{}, err
 	}
-	if err := q.BumpCourseRevision(ctx, params.ID); err != nil {
+	if err := tx.Commit(ctx); err != nil {
+		return Record{}, err
+	}
+	return toRecord(GetCourseByIDRow(row)), nil
+}
+
+func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus, expectedRevision *int64) (Record, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Record{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	locked, err := q.LockCourse(ctx, id)
+	if err != nil {
+		return Record{}, err
+	}
+	if locked.Native {
+		return Record{}, ErrEditorDocumentRequired
+	}
+	if expectedRevision != nil && locked.Revision != *expectedRevision {
+		return Record{}, materials.ErrRevisionConflict
+	}
+	row, err := q.UpdateCourseStatus(ctx, UpdateCourseStatusParams{Status: status, ID: id})
+	if err != nil {
 		return Record{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -161,19 +196,8 @@ func (s *Store) Update(ctx context.Context, params UpdateParams) (Record, error)
 	return toRecord(GetCourseByIDRow(row)), nil
 }
 
-func (s *Store) UpdateStatus(ctx context.Context, id uuid.UUID, status CourseStatus) (Record, error) {
-	row, err := s.queries.UpdateCourseStatus(ctx, UpdateCourseStatusParams{Status: status, ID: id})
-	if err != nil {
-		return Record{}, err
-	}
-	return toRecord(GetCourseByIDRow(row)), nil
-}
-
-// toRecord maps a 7-column course projection to the domain record. All course
-// read/write queries return structurally identical rows, so callers convert to
-// GetCourseByIDRow; the extra v2 columns on the courses table are read elsewhere.
 func toRecord(row GetCourseByIDRow) Record {
-	return Record{
+	return Record{Revision: row.Revision, Presentation: row.Presentation, UsageState: row.UsageState, PresetSelection: row.PresetSelection, PresetID: textPtr(row.PresetID),
 		ID:          row.ID,
 		Code:        row.Code,
 		Title:       row.Title,

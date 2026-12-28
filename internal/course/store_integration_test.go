@@ -66,7 +66,7 @@ func TestStoreCourseLifecycle(t *testing.T) {
 	assert.Nil(t, updated.Description)
 	assert.Equal(t, CourseStatusDRAFT, updated.Status)
 
-	published, err := store.UpdateStatus(ctx, created.ID, CourseStatusPUBLISHED)
+	published, err := store.UpdateStatus(ctx, created.ID, CourseStatusPUBLISHED, nil)
 	require.NoError(t, err)
 	assert.Equal(t, CourseStatusPUBLISHED, published.Status)
 	assert.Equal(t, created.CreatedAt, published.CreatedAt)
@@ -82,7 +82,7 @@ func TestStoreListAndCountCourses(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.Create(ctx, CreateParams{Code: prefix + "%LITERAL", Title: prefix + "Percent"})
 	require.NoError(t, err)
-	_, err = store.UpdateStatus(ctx, first.ID, CourseStatusPUBLISHED)
+	_, err = store.UpdateStatus(ctx, first.ID, CourseStatusPUBLISHED, nil)
 	require.NoError(t, err)
 
 	t.Run("filters by status", func(t *testing.T) {

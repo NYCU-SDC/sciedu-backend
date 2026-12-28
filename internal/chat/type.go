@@ -132,11 +132,12 @@ type ChatMessage struct {
 }
 
 type AgentsRequest struct {
-	Messages []ChatMessage `json:"messages"`
-	Preset   string        `json:"preset,omitempty"`
-	Session  string        `json:"session,omitempty"`
-	Stream   bool          `json:"stream"`
-	User     string        `json:"user,omitempty"`
+	CourseBound bool          `json:"-"`
+	Messages    []ChatMessage `json:"messages"`
+	Preset      string        `json:"preset,omitempty"`
+	Session     string        `json:"session,omitempty"`
+	Stream      bool          `json:"stream"`
+	User        string        `json:"user,omitempty"`
 }
 
 type ChatPage struct {
