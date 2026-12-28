@@ -31,10 +31,6 @@ jobs:
               "notify_discord": {
                 "enable": true,
                 "channel": "sciedu-activity"
-              },
-              "cleanup_domain": {
-                "enable": true,
-                "name": "pr-${{ github.event.pull_request.number }}.sciedu.sdc.nycu.club"
               }
             }
           }'

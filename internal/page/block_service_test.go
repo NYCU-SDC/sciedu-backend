@@ -137,8 +137,8 @@ func TestBlockServiceCreateValidatesResource_TableDriven(t *testing.T) {
 			if block.DisplayOrder != tt.request.DisplayOrder {
 				t.Fatalf("expected display order %d, got %d", tt.request.DisplayOrder, block.DisplayOrder)
 			}
-			if len(querier.calls) != 1 || querier.calls[0] != tt.wantCall {
-				t.Fatalf("expected a single %s call, got %v", tt.wantCall, querier.calls)
+			if len(querier.calls) != 2 || querier.calls[0] != "LockCourseForPageReorder" || querier.calls[1] != tt.wantCall {
+				t.Fatalf("expected the course lock followed by %s, got %v", tt.wantCall, querier.calls)
 			}
 		})
 	}
@@ -239,8 +239,8 @@ func TestBlockServiceDeleteScopesByPage(t *testing.T) {
 	if got.PageID != pageID || got.ID != blockID {
 		t.Fatalf("expected the delete to be scoped to page %s block %s, got %+v", pageID, blockID, got)
 	}
-	wantCalls := []string{"DeleteBlock"}
-	if len(querier.calls) != len(wantCalls) || querier.calls[0] != wantCalls[0] {
+	wantCalls := []string{"LockCourseForPageReorder", "DeleteBlock"}
+	if len(querier.calls) != len(wantCalls) || querier.calls[0] != wantCalls[0] || querier.calls[1] != wantCalls[1] {
 		t.Fatalf("expected calls %v, got %v", wantCalls, querier.calls)
 	}
 }
@@ -264,13 +264,13 @@ func TestBlockServiceReorder_TableDriven(t *testing.T) {
 		{
 			name:      "reorders every block",
 			requested: []uuid.UUID{second, first},
-			wantCalls: []string{"LockPageForBlockReorder", "DeferOrderConstraints", "SetBlockOrders"},
+			wantCalls: []string{"LockCourseForPageReorder", "LockPageForBlockReorder", "DeferOrderConstraints", "SetBlockOrders"},
 		},
 		{
 			name:      "rejects a mismatched set without writing",
 			requested: []uuid.UUID{first, uuid.New()},
 			wantErr:   errInvalidBlockPayload,
-			wantCalls: []string{"LockPageForBlockReorder"},
+			wantCalls: []string{"LockCourseForPageReorder", "LockPageForBlockReorder"},
 		},
 	}
 

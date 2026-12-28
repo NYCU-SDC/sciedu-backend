@@ -30,6 +30,8 @@ services:
       - "traefik.http.routers.sciedu-backend-${VERSION}.entrypoints=websecure"
       - "traefik.http.routers.sciedu-backend-${VERSION}.tls=true"
       - "traefik.http.routers.sciedu-backend-${VERSION}.tls.certresolver=cloudflare"
+      - "traefik.http.routers.sciedu-backend-${VERSION}.tls.domains[0].main=sciedu.sdc.nycu.club"
+      - "traefik.http.routers.sciedu-backend-${VERSION}.tls.domains[0].sans=*.sciedu.sdc.nycu.club"
       - "traefik.http.services.sciedu-backend-${VERSION}.loadbalancer.server.port=8080"
       - "vector.enable=true"
   postgres:

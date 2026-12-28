@@ -121,6 +121,25 @@ func (s *BlockService) listByPage(ctx context.Context, pageID uuid.UUID) ([]Bloc
 	return s.toBlocks(ctx, rows)
 }
 
+// guardPageMutation locks the parent course and revalidates the page before any write.
+func guardPageMutation(ctx context.Context, pq PageQuerier, pageID uuid.UUID, logger *zap.Logger) error {
+	page, err := pq.GetPageByID(ctx, pageID)
+	if err != nil {
+		return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), logger, "get page")
+	}
+	if err := guardLegacyMutation(ctx, pq, page.CourseID, logger); err != nil {
+		return err
+	}
+	current, err := pq.GetPageByID(ctx, pageID)
+	if err != nil {
+		return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), logger, "revalidate page")
+	}
+	if current.CourseID != page.CourseID {
+		return handlerutil.NewNotFoundError("pages", "id", pageID.String(), "")
+	}
+	return nil
+}
+
 func (s *BlockService) Create(ctx context.Context, pageID uuid.UUID, req BlockRequest) (Block, error) {
 	if err := validateDisplayOrder(req.DisplayOrder, errInvalidBlockPayload); err != nil {
 		return Block{}, err
@@ -132,27 +151,34 @@ func (s *BlockService) Create(ctx context.Context, pageID uuid.UUID, req BlockRe
 		return Block{}, err
 	}
 
-	var (
-		row PageBlock
-		err error
-	)
-	if req.Type == BlockTypeQuestion {
-		row, err = s.querier.CreateQuestionBlock(ctx, CreateQuestionBlockParams{
-			PageID:       pageID,
-			QuestionID:   toPgUUID(req.ResourceID),
-			DisplayOrder: req.DisplayOrder,
-			Required:     req.Required,
-		})
-	} else {
-		row, err = s.querier.CreateContentBlock(ctx, CreateContentBlockParams{
-			PageID:       pageID,
-			ContentID:    toPgUUID(req.ResourceID),
-			DisplayOrder: req.DisplayOrder,
-			Required:     req.Required,
-		})
-	}
+	var row PageBlock
+	err := s.querier.WithinTx(ctx, func(pq PageQuerier, bq BlockQuerier) error {
+		if err := guardPageMutation(ctx, pq, pageID, s.logger); err != nil {
+			return err
+		}
+		var err error
+		if req.Type == BlockTypeQuestion {
+			row, err = bq.CreateQuestionBlock(ctx, CreateQuestionBlockParams{
+				PageID:       pageID,
+				QuestionID:   toPgUUID(req.ResourceID),
+				DisplayOrder: req.DisplayOrder,
+				Required:     req.Required,
+			})
+		} else {
+			row, err = bq.CreateContentBlock(ctx, CreateContentBlockParams{
+				PageID:       pageID,
+				ContentID:    toPgUUID(req.ResourceID),
+				DisplayOrder: req.DisplayOrder,
+				Required:     req.Required,
+			})
+		}
+		if err != nil {
+			return databaseutil.WrapDBError(err, s.logger, "create page block")
+		}
+		return nil
+	})
 	if err != nil {
-		return Block{}, databaseutil.WrapDBError(err, s.logger, "create page block")
+		return Block{}, wrapTransactionError(err, s.logger, "commit create page block")
 	}
 
 	return blockFromRow(row, req.Type, req.ResourceID), nil
@@ -162,34 +188,44 @@ func (s *BlockService) Update(ctx context.Context, pageID, blockID uuid.UUID, re
 	if err := validateDisplayOrder(req.DisplayOrder, errInvalidBlockPayload); err != nil {
 		return Block{}, err
 	}
-	if err := s.ensureBlockBelongsToPage(ctx, pageID, blockID); err != nil {
+	if err := ensureBlockBelongsToPage(ctx, s.querier, pageID, blockID, s.logger); err != nil {
 		return Block{}, err
 	}
 	if err := s.validateResource(ctx, req.Type, req.ResourceID); err != nil {
 		return Block{}, err
 	}
 
-	var (
-		row PageBlock
-		err error
-	)
-	if req.Type == BlockTypeQuestion {
-		row, err = s.querier.UpdateQuestionBlock(ctx, UpdateQuestionBlockParams{
-			ID:           blockID,
-			QuestionID:   toPgUUID(req.ResourceID),
-			DisplayOrder: req.DisplayOrder,
-			Required:     req.Required,
-		})
-	} else {
-		row, err = s.querier.UpdateContentBlock(ctx, UpdateContentBlockParams{
-			ID:           blockID,
-			ContentID:    toPgUUID(req.ResourceID),
-			DisplayOrder: req.DisplayOrder,
-			Required:     req.Required,
-		})
-	}
+	var row PageBlock
+	err := s.querier.WithinTx(ctx, func(pq PageQuerier, bq BlockQuerier) error {
+		if err := guardPageMutation(ctx, pq, pageID, s.logger); err != nil {
+			return err
+		}
+		if err := ensureBlockBelongsToPage(ctx, bq, pageID, blockID, s.logger); err != nil {
+			return err
+		}
+		var err error
+		if req.Type == BlockTypeQuestion {
+			row, err = bq.UpdateQuestionBlock(ctx, UpdateQuestionBlockParams{
+				ID:           blockID,
+				QuestionID:   toPgUUID(req.ResourceID),
+				DisplayOrder: req.DisplayOrder,
+				Required:     req.Required,
+			})
+		} else {
+			row, err = bq.UpdateContentBlock(ctx, UpdateContentBlockParams{
+				ID:           blockID,
+				ContentID:    toPgUUID(req.ResourceID),
+				DisplayOrder: req.DisplayOrder,
+				Required:     req.Required,
+			})
+		}
+		if err != nil {
+			return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), s.logger, "update page block")
+		}
+		return nil
+	})
 	if err != nil {
-		return Block{}, databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), s.logger, "update page block")
+		return Block{}, wrapTransactionError(err, s.logger, "commit update page block")
 	}
 
 	return blockFromRow(row, req.Type, req.ResourceID), nil
@@ -198,14 +234,20 @@ func (s *BlockService) Update(ctx context.Context, pageID, blockID uuid.UUID, re
 // Delete scopes the statement by page_id, so a block on another page is
 // indistinguishable from a missing one without a second, racy lookup.
 func (s *BlockService) Delete(ctx context.Context, pageID, blockID uuid.UUID) error {
-	rows, err := s.querier.DeleteBlock(ctx, DeleteBlockParams{ID: blockID, PageID: pageID})
-	if err != nil {
-		return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), s.logger, "delete page block")
-	}
-	if rows == 0 {
-		return handlerutil.NewNotFoundError("page_blocks", "id", blockID.String(), "")
-	}
-	return nil
+	err := s.querier.WithinTx(ctx, func(pq PageQuerier, bq BlockQuerier) error {
+		if err := guardPageMutation(ctx, pq, pageID, s.logger); err != nil {
+			return err
+		}
+		rows, err := bq.DeleteBlock(ctx, DeleteBlockParams{ID: blockID, PageID: pageID})
+		if err != nil {
+			return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), s.logger, "delete page block")
+		}
+		if rows == 0 {
+			return handlerutil.NewNotFoundError("page_blocks", "id", blockID.String(), "")
+		}
+		return nil
+	})
+	return wrapTransactionError(err, s.logger, "commit delete page block")
 }
 
 // Reorder replaces the display order of every block in a page. Validation,
@@ -215,7 +257,10 @@ func (s *BlockService) Reorder(ctx context.Context, pageID uuid.UUID, blockIDs [
 	var rows []PageBlock
 	// The parent lock serializes membership changes before the transaction reads
 	// and validates the complete PageBlock set.
-	err := s.querier.WithinTx(ctx, func(_ PageQuerier, blockQuerier BlockQuerier) error {
+	err := s.querier.WithinTx(ctx, func(pageQuerier PageQuerier, blockQuerier BlockQuerier) error {
+		if err := guardPageMutation(ctx, pageQuerier, pageID, s.logger); err != nil {
+			return err
+		}
 		if _, err := blockQuerier.LockPageForBlockReorder(ctx, pageID); err != nil {
 			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), s.logger, "lock page for block reorder")
 		}
@@ -342,10 +387,10 @@ func (s *BlockService) ensurePageExists(ctx context.Context, pageID uuid.UUID) e
 	return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", pageID.String(), s.logger, "get page")
 }
 
-func (s *BlockService) ensureBlockBelongsToPage(ctx context.Context, pageID, blockID uuid.UUID) error {
-	row, err := s.querier.GetBlockByID(ctx, blockID)
+func ensureBlockBelongsToPage(ctx context.Context, q BlockQuerier, pageID, blockID uuid.UUID, logger *zap.Logger) error {
+	row, err := q.GetBlockByID(ctx, blockID)
 	if err != nil {
-		return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), s.logger, "get page block")
+		return databaseutil.WrapDBErrorWithKeyValue(err, "page_blocks", "id", blockID.String(), logger, "get page block")
 	}
 	if row.PageID != pageID {
 		return handlerutil.NewNotFoundError("page_blocks", "id", blockID.String(), "")
