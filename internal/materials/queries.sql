@@ -103,10 +103,16 @@ WHERE course_id = $1 AND id <> ALL($2::uuid[]);
 -- DO UPDATE path: WHERE EXISTS blocks moving an EXISTING block whose current page is in
 -- another course. Same-course moves between pages stay legal (checked via current page_id).
 INSERT INTO page_blocks (id, page_id, content_id, question_id, display_order, required, updated_at)
-SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::int, $6::bool, now()
+SELECT sqlc.arg(id)::uuid,
+       sqlc.arg(page_id)::uuid,
+       sqlc.narg(content_id)::uuid,
+       sqlc.narg(question_id)::uuid,
+       sqlc.arg(display_order)::int,
+       sqlc.arg(required)::bool,
+       now()
 WHERE EXISTS (
     SELECT 1 FROM pages
-    WHERE pages.id = $2 AND pages.course_id = $7
+    WHERE pages.id = sqlc.arg(page_id) AND pages.course_id = sqlc.arg(course_id)
 )
 ON CONFLICT (id) DO UPDATE
 SET page_id = EXCLUDED.page_id,
@@ -117,7 +123,7 @@ SET page_id = EXCLUDED.page_id,
     updated_at = now()
 WHERE EXISTS (
     SELECT 1 FROM pages
-    WHERE pages.id = page_blocks.page_id AND pages.course_id = $7
+    WHERE pages.id = page_blocks.page_id AND pages.course_id = sqlc.arg(course_id)
 );
 
 -- name: DeleteDocumentBlocksNotIn :exec
