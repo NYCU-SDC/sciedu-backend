@@ -22,6 +22,21 @@ type PageQuerier interface {
 	LockCourseForPageReorder(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	DeferOrderConstraints(ctx context.Context) error
 	SetPageOrders(ctx context.Context, arg SetPageOrdersParams) ([]Page, error)
+	CourseHasPresentation(ctx context.Context, id uuid.UUID) (bool, error)
+	BumpCourseRevision(ctx context.Context, id uuid.UUID) error
+}
+
+// guardLegacyMutation rejects a Page/Block write on a native-v2 course (edit via
+// the editor) and bumps a legacy course's revision in the same transaction.
+func guardLegacyMutation(ctx context.Context, q PageQuerier, courseID uuid.UUID) error {
+	isV2, err := q.CourseHasPresentation(ctx, courseID)
+	if err != nil {
+		return err
+	}
+	if isV2 {
+		return errEditorDocumentRequired
+	}
+	return q.BumpCourseRevision(ctx, courseID)
 }
 
 type Transactor interface {
@@ -123,13 +138,24 @@ func (s *PageService) Create(ctx context.Context, courseID uuid.UUID, req PageRe
 		return Detail{}, err
 	}
 
-	page, err := s.querier.CreatePage(ctx, CreatePageParams{
-		CourseID:     courseID,
-		Title:        req.Title,
-		DisplayOrder: req.DisplayOrder,
+	var page Page
+	err := s.querier.WithinTx(ctx, func(pq PageQuerier, _ BlockQuerier) error {
+		if err := guardLegacyMutation(ctx, pq, courseID); err != nil {
+			return err
+		}
+		created, err := pq.CreatePage(ctx, CreatePageParams{
+			CourseID:     courseID,
+			Title:        req.Title,
+			DisplayOrder: req.DisplayOrder,
+		})
+		if err != nil {
+			return databaseutil.WrapDBError(err, s.logger, "create page")
+		}
+		page = created
+		return nil
 	})
 	if err != nil {
-		return Detail{}, databaseutil.WrapDBError(err, s.logger, "create page")
+		return Detail{}, wrapTransactionError(err, s.logger, "commit create page")
 	}
 
 	return Detail{Page: page, Blocks: []Block{}}, nil
@@ -140,13 +166,28 @@ func (s *PageService) Update(ctx context.Context, id uuid.UUID, req PageRequest)
 		return Detail{}, err
 	}
 
-	page, err := s.querier.UpdatePage(ctx, UpdatePageParams{
-		ID:           id,
-		Title:        req.Title,
-		DisplayOrder: req.DisplayOrder,
+	var page Page
+	err := s.querier.WithinTx(ctx, func(pq PageQuerier, _ BlockQuerier) error {
+		existing, err := pq.GetPageByID(ctx, id)
+		if err != nil {
+			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "get page")
+		}
+		if err := guardLegacyMutation(ctx, pq, existing.CourseID); err != nil {
+			return err
+		}
+		updated, err := pq.UpdatePage(ctx, UpdatePageParams{
+			ID:           id,
+			Title:        req.Title,
+			DisplayOrder: req.DisplayOrder,
+		})
+		if err != nil {
+			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "update page")
+		}
+		page = updated
+		return nil
 	})
 	if err != nil {
-		return Detail{}, databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "update page")
+		return Detail{}, wrapTransactionError(err, s.logger, "commit update page")
 	}
 
 	blocks, err := s.blockService.listByPage(ctx, id)
@@ -158,14 +199,24 @@ func (s *PageService) Update(ctx context.Context, id uuid.UUID, req PageRequest)
 }
 
 func (s *PageService) Delete(ctx context.Context, id uuid.UUID) error {
-	rows, err := s.querier.DeletePage(ctx, id)
-	if err != nil {
-		return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "delete page")
-	}
-	if rows == 0 {
-		return handlerutil.NewNotFoundError("pages", "id", id.String(), "")
-	}
-	return nil
+	err := s.querier.WithinTx(ctx, func(pq PageQuerier, _ BlockQuerier) error {
+		existing, err := pq.GetPageByID(ctx, id)
+		if err != nil {
+			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "get page")
+		}
+		if err := guardLegacyMutation(ctx, pq, existing.CourseID); err != nil {
+			return err
+		}
+		rows, err := pq.DeletePage(ctx, id)
+		if err != nil {
+			return databaseutil.WrapDBErrorWithKeyValue(err, "pages", "id", id.String(), s.logger, "delete page")
+		}
+		if rows == 0 {
+			return handlerutil.NewNotFoundError("pages", "id", id.String(), "")
+		}
+		return nil
+	})
+	return wrapTransactionError(err, s.logger, "commit delete page")
 }
 
 // Reorder replaces the display order of every page in a course. Validation,
@@ -178,6 +229,9 @@ func (s *PageService) Reorder(ctx context.Context, courseID uuid.UUID, pageIDs [
 	err := s.querier.WithinTx(ctx, func(pageQuerier PageQuerier, _ BlockQuerier) error {
 		if _, err := pageQuerier.LockCourseForPageReorder(ctx, courseID); err != nil {
 			return databaseutil.WrapDBErrorWithKeyValue(err, "courses", "id", courseID.String(), s.logger, "lock course for page reorder")
+		}
+		if err := guardLegacyMutation(ctx, pageQuerier, courseID); err != nil {
+			return err
 		}
 
 		existing, err := pageQuerier.ListPagesByCourse(ctx, courseID)

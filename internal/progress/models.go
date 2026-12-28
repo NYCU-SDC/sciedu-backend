@@ -188,13 +188,23 @@ type CorrectAnswer struct {
 }
 
 type Course struct {
-	ID          uuid.UUID
-	Code        string
-	Title       string
-	Description pgtype.Text
-	Status      CourseStatus
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	ID              uuid.UUID
+	Code            string
+	Title           string
+	Description     pgtype.Text
+	Status          CourseStatus
+	Revision        int64
+	Presentation    []byte
+	PresetSelection string
+	PresetID        pgtype.Text
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+}
+
+type CourseRetiredID struct {
+	CourseID  uuid.UUID
+	RetiredID uuid.UUID
+	RetiredAt pgtype.Timestamptz
 }
 
 type Experiment struct {
@@ -220,6 +230,20 @@ type ExperimentParticipant struct {
 	ExperimentID uuid.UUID
 	UserID       uuid.UUID
 	AssignedAt   pgtype.Timestamptz
+}
+
+type IdempotencyRecord struct {
+	ID                 uuid.UUID
+	ActorID            uuid.UUID
+	Method             string
+	Path               string
+	IdempotencyKey     uuid.UUID
+	RequestFingerprint string
+	Status             string
+	ResponseStatus     pgtype.Int4
+	ResponseBody       []byte
+	CreatedAt          pgtype.Timestamptz
+	UpdatedAt          pgtype.Timestamptz
 }
 
 type Message struct {
@@ -271,6 +295,7 @@ type Page struct {
 	CourseID     uuid.UUID
 	Title        string
 	DisplayOrder int32
+	Presentation []byte
 	CreatedAt    pgtype.Timestamptz
 	UpdatedAt    pgtype.Timestamptz
 }
@@ -287,13 +312,14 @@ type PageBlock struct {
 }
 
 type PageProgress struct {
-	StudentID   uuid.UUID
-	PageID      uuid.UUID
-	CourseID    uuid.UUID
-	ReachedAt   pgtype.Timestamptz
-	CompletedAt pgtype.Timestamptz
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	StudentID    uuid.UUID
+	ExperimentID uuid.UUID
+	PageID       uuid.UUID
+	CourseID     uuid.UUID
+	ReachedAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
 }
 
 type PageVisit struct {
@@ -347,6 +373,7 @@ type User struct {
 	Email       string
 	Name        string
 	AvatarUrl   pgtype.Text
+	GradeLevel  pgtype.Int4
 	Roles       []interface{}
 	LastLoginAt pgtype.Timestamptz
 	DisabledAt  pgtype.Timestamptz
